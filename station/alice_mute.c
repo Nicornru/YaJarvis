@@ -53,9 +53,12 @@ static spotter_next_fn real_next(const char *name) {
     return (spotter_next_fn)sym;
 }
 
+/* В тихом режиме штатный spotter ждёт события, а не возвращает 0 сразу: без паузы
+ * platformd крутится вхолостую и растёт по памяти до selfDestroyer. */
 int spotter_get_next_event(void *spotter, void **err) {
     if (quiet_on()) {
         note_once("suppressed spotter_get_next_event\n");
+        sleep(1);
         return 0;
     }
     spotter_next_fn fn = real_next("spotter_get_next_event");
@@ -65,6 +68,7 @@ int spotter_get_next_event(void *spotter, void **err) {
 int spotter_get_next_event_seamless(void *spotter, void **err) {
     if (quiet_on()) {
         note_once("suppressed spotter_get_next_event_seamless\n");
+        sleep(1);
         return 0;
     }
     spotter_next_fn fn = real_next("spotter_get_next_event_seamless");
