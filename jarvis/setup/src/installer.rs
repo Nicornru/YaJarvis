@@ -282,7 +282,7 @@ fn parse_adb_address_str(input: &str) -> Result<SocketAddrV4, String> {
         .parse::<SocketAddrV4>()
         .ok()
         .filter(|address| address.port() != 0)
-        .ok_or_else(|| INVALID_ADB_ADDRESS.to_string())
+        .ok_or_else(|| INVALID_ADDRESS.to_string())
 }
 
 pub async fn run_check_cli(raw_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
