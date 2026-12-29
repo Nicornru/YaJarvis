@@ -6,6 +6,19 @@ on:
 permissions:
   contents: read
 jobs:
+  max-rev5:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Station Max audio helpers for Android 9 (arm64)
+        run: sh android/build.sh
+      - name: Check AAudio, VQE framing and the foreground launcher
+        run: |
+          sh android/tests/audio.sh
+          cc -std=c11 -O2 -Wall -Wextra -Werror android/tests/vqe_frames.c -o "$RUNNER_TEMP/vqe-frames"
+          "$RUNNER_TEMP/vqe-frames"
+          python3 -I android/tests/rev5.py -v
+          python3 -I android/tests/bridge_loopback.py -v
   test:
     runs-on: ubuntu-latest
     steps:
@@ -66,3 +79,7 @@ jobs:
           strip target/debug/plugin-smoke
           cd ..
           python3 scripts/test-official-plugins.py jarvis/target/debug/jarvis jarvis/target/debug/plugin-smoke
+      - name: Check Station Max audio delivery to the freshly built core
+        env:
+          JARVIS_TEST_CORE: jarvis/target/debug/jarvis
+        run: python3 -I android/tests/bridge_loopback.py -v Loopback.test_core
