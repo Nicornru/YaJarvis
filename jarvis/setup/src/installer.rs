@@ -2294,6 +2294,7 @@ fn android_files_for_mode(mode: &str, has_aaudio: bool) -> Vec<&'static str> {
             "dns-stub",
             "spotcmd",
             "alice_mute.so",
+            "ring_guard.so",
             "vqe_tap.so",
             "jarvisd.sh",
         ],
@@ -2406,6 +2407,11 @@ fi"#
     cp -f "$s/alice_mute.so" "$data/alice_mute.so.new"
     chmod 644 "$data/alice_mute.so.new"
     mv -f "$data/alice_mute.so.new" "$data/alice_mute.so"
+fi
+if [ -f "$s/ring_guard.so" ]; then
+    cp -f "$s/ring_guard.so" "$data/ring_guard.so.new"
+    chmod 644 "$data/ring_guard.so.new"
+    mv -f "$data/ring_guard.so.new" "$data/ring_guard.so"
 fi
 if [ -f "$s/vqe_tap.so" ]; then
     cp -f "$s/vqe_tap.so" "$data/vqe_tap.so.new"

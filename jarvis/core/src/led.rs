@@ -4085,6 +4085,15 @@ impl Leds {
         st.midi.plugin_ring.initialized = true;
         st.midi.plugin_ring.alice_music = alice_music;
         if alice_music { st.drop_plugin_ring(); }
+        // tulip: пока рисуем кольцо сами, стоковый platformd параллельно пишет в /dev/i2c-0 — его кадры дёргают анимацию. Флаг для preload ring_guard.so в platformd (см. station/ring_guard.c).
+        if crate::hardware::is_android() {
+            let flag = std::path::Path::new("/dev/jarvisd/ring-owner.jv");
+            if !draws && !flag.exists() {
+                let _ = std::fs::write(flag, b"jarvisd\n");
+            } else if draws && flag.exists() {
+                let _ = std::fs::remove_file(flag);
+            }
+        }
         if st.firmware == draws && st.firmware_music == (draws && alice_music) {
             return;
         }
