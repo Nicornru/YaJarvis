@@ -2460,12 +2460,15 @@ done
 {seed_block}
 rm -f "$s/seed.json"
 if ! pidof dns-stub >/dev/null 2>&1; then
-    dns1=$(getprop net.dns1 2>/dev/null || true)
-    case "$dns1" in ''|*[!0-9.]*) dns1="" ;; *.*.*.*) ;; *) dns1="" ;; esac
+    dns1=""
+    for prop in net.dns1 net.dns2 net.dns3 net.dns4; do
+        c=$(getprop "$prop" 2>/dev/null || true)
+        case "$c" in ''|*[!0-9.]*) ;; *.*.*.*) dns1="$c"; break ;; esac
+    done
     if [ -z "$dns1" ]; then
-        dns1=$(ip route show default 2>/dev/null | awk '{{for (i=1;i<=NF;i++) if ($i=="via") {{print $(i+1); exit}}}}' || true)
+        dns1=$(ip route 2>/dev/null | awk '$1 == "default" {{ for (i=1;i<=NF;i++) if ($i=="via") {{ print $(i+1); exit }} }}' || true)
     fi
-    case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; *.*.*.*) ;; *) dns1="1.1.1.1" ;; esac
+    case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; esac
     if [ "$dns1" = "1.1.1.1" ]; then dns2="8.8.8.8"; else dns2="1.1.1.1"; fi
     setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
     sleep 1
