@@ -2429,17 +2429,24 @@ done
 {backup_block}
 {seed_block}
 rm -f "$s/seed.json"
-if ! pidof dns-stub >/dev/null 2>&1; then
-    dns1=$(getprop net.dns1 2>/dev/null || true)
-    case "$dns1" in ''|*[!0-9.]*) dns1="" ;; *.*.*.*) ;; *) dns1="" ;; esac
-    if [ -z "$dns1" ]; then
-        dns1=$(ip route show default 2>/dev/null | awk '{{for (i=1;i<=NF;i++) if ($i=="via") {{print $(i+1); exit}}}}' || true)
-    fi
-    case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; *.*.*.*) ;; *) dns1="1.1.1.1" ;; esac
-    if [ "$dns1" = "1.1.1.1" ]; then dns2="8.8.8.8"; else dns2="1.1.1.1"; fi
-    setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
+for p in $(pidof dns-stub 2>/dev/null || true); do kill "$p" 2>/dev/null || true; done
+i=0
+while [ "$i" -lt 5 ] && pidof dns-stub >/dev/null 2>&1; do
+    i=$((i + 1))
     sleep 1
+done
+dns1=""
+for n in 1 2 3 4; do
+    v=$(getprop "net.dns$n" 2>/dev/null || true)
+    case "$v" in ''|*[!0-9.]*) ;; *.*.*.*) dns1="$v"; break ;; esac
+done
+if [ -z "$dns1" ]; then
+    dns1=$(ip route show default 2>/dev/null | awk '{{for (i=1;i<=NF;i++) if ($i=="via") {{print $(i+1); exit}}}}' || true)
 fi
+case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; *.*.*.*) ;; *) dns1="1.1.1.1" ;; esac
+if [ "$dns1" = "1.1.1.1" ]; then dns2="8.8.8.8"; else dns2="1.1.1.1"; fi
+setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
+sleep 1
 {mic_block}
 old=$(pidof jarvisd 2>/dev/null || true)
 if [ -n "$old" ]; then
@@ -3775,7 +3782,8 @@ mod mic_and_script_tests {
         let with_mic = android_install_script("/data/local/tmp/s", "max-root", true, true, false, true);
         assert!(with_mic.contains("max-mic.sh\" on"));
         assert!(with_mic.contains("/data/local/jarvis"));
-        assert!(with_mic.contains("dns-stub"));
+        assert!(with_mic.contains("dns-stub\" \"$dns1\" \"$dns2\""));
+        assert!(!with_mic.contains("if ! pidof dns-stub"), "после обновления нужен новый dns-stub, а не прежний");
         assert!(with_mic.contains("seed.json"));
         assert!(!with_mic.contains("remount,rw"));
         assert!(!with_mic.contains("/etc/init.d"));
