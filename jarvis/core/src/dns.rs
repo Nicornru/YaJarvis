@@ -1,6 +1,8 @@
 //! DNS из панели. На Linux-колонках управляем источником конфига штатного
 //! Unbound (`/data/unbound.conf.head`, который читает dhcpcd-хук), на Android —
-//! netd текущей Wi-Fi сети. `/etc/resolv.conf` на Linux не трогаем.
+//! netd текущей Wi-Fi сети (его слушают Алиса и приложения) и `dns-stub`: статическое ядро
+//! и плагины на Android системный DNS не видят и спрашивают `127.0.0.1`.
+//! `/etc/resolv.conf` на Linux не трогаем.
 
 use std::net::IpAddr;
 
@@ -858,7 +860,7 @@ fn command_ok(program: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn atomic_write(path: &std::path::Path, data: &[u8], mode: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1510,6 +1512,48 @@ fn android_args(net: &AndroidNet, list: &[String]) -> Vec<String> {
     args
 }
 
+/// Первая строка файла для `dns-stub`: откуда адреса. Сам `dns-stub` её пропускает.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+const STUB_CUSTOM: &str = "# из панели";
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+const STUB_NETWORK: &str = "# от сети";
+
+/// Каким должен стать файл `dns-stub`: `None` — убрать, тогда он берёт адреса из строки запуска.
+/// Без сети остаются адреса прошлой сети, а выбор панели после возврата к «Автоматически» — нет.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+fn stub_text(custom: &[String], network: &[String], current: Option<String>) -> Option<String> {
+    let (title, list) = if custom.is_empty() { (STUB_NETWORK, network) } else { (STUB_CUSTOM, custom) };
+    if list.is_empty() {
+        return current.filter(|text| !text.starts_with(STUB_CUSTOM));
+    }
+    let mut list: Vec<&str> = list.iter().map(String::as_str).collect();
+    if custom.is_empty() {
+        // IPv6 роутера бывает недоступен, а до запасного адреса `dns-stub` ждёт полторы секунды.
+        list.sort_by_key(|ip| ip.contains(':'));
+    }
+    Some(format!("{title}\n{}\n", list.join("\n")))
+}
+
+/// Когда в режиме «Автоматически» спрашивать DNS сети: минуту после смены адреса колонки,
+/// потом раз в пять минут. Проход — 10 секунд, а `dumpsys` на каждом был бы лишней нагрузкой.
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+#[derive(Default)]
+struct NetworkCheck {
+    lan: Option<std::net::Ipv4Addr>,
+    pass: u32,
+}
+
+#[cfg(any(target_os = "android", target_os = "linux", test))]
+impl NetworkCheck {
+    fn due(&mut self, lan: Option<std::net::Ipv4Addr>) -> bool {
+        if lan != self.lan {
+            *self = Self { lan, pass: 0 };
+        }
+        self.pass = self.pass.wrapping_add(1);
+        lan.is_some() && (self.pass <= 6 || self.pass.is_multiple_of(30))
+    }
+}
+
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod android {
     use super::*;
@@ -1567,6 +1611,25 @@ mod android {
         (dir.join("android.active"), dir.join("android.auto"), dir.join("lock"))
     }
 
+    fn stub_file(data_dir: &Path) -> std::path::PathBuf {
+        data_dir.join("dns").join("upstream")
+    }
+
+    fn stub_is_custom(data_dir: &Path) -> bool {
+        fs::read_to_string(stub_file(data_dir)).is_ok_and(|text| text.starts_with(STUB_CUSTOM))
+    }
+
+    /// Отдаёт адреса `dns-stub`: он перечитывает файл сам, перезапуск не нужен.
+    fn sync_stub(data_dir: &Path, custom: &[String], network: &[String]) -> Result<(), String> {
+        let path = stub_file(data_dir);
+        let current = fs::read_to_string(&path).ok();
+        match stub_text(custom, network, current.clone()) {
+            text if text == current => Ok(()),
+            Some(text) => atomic_write(&path, text.as_bytes(), 0o644),
+            None => fs::remove_file(&path).map_err(|e| format!("не удалось убрать {}: {e}", path.display())),
+        }
+    }
+
     fn restore_auto(data_dir: &Path, net: Option<AndroidNet>) -> Result<(), String> {
         let (active, auto_path, _) = files(data_dir);
         if !active.is_file() {
@@ -1592,6 +1655,10 @@ mod android {
     }
 
     pub fn apply(data_dir: &Path, mode: Mode, entries: &[Entry]) -> Result<(), String> {
+        apply_checking(data_dir, mode, entries, true)
+    }
+
+    fn apply_checking(data_dir: &Path, mode: Mode, entries: &[Entry], ask_network: bool) -> Result<(), String> {
         let (active, auto_path, lock_path) = files(data_dir);
         let _lock = fs::OpenOptions::new().create(true).read(true).write(true).open(lock_path).ok();
         let want_servers = if mode == Mode::Custom { entries } else { &[] };
@@ -1599,27 +1666,29 @@ mod android {
             return Err("DoT не поддерживается системным DNS Android".into());
         }
         if want_servers.is_empty() {
-            if !active.is_file() {
+            if !active.is_file() && !ask_network && !stub_is_custom(data_dir) {
                 return Ok(());
             }
             let net = match android_network() {
                 Ok(n) => n,
                 Err(e) => {
                     log::warn!("DNS: {e}");
-                    return Ok(());
+                    None
                 }
             };
-            return restore_auto(data_dir, net);
+            let network = net.as_ref().map(|n| n.dns.clone()).unwrap_or_default();
+            restore_auto(data_dir, net)?;
+            return sync_stub(data_dir, &[], &network);
         }
+        let list: Vec<String> = want_servers.iter().map(|e| e.ip.to_string()).collect();
         let net = match android_network()? {
             Some(n) => n,
-            None => return Ok(()),
+            None => return sync_stub(data_dir, &list, &[]),
         };
-        let list: Vec<String> = want_servers.iter().map(|e| e.ip.to_string()).collect();
         let joined = list.join(", ");
         let key = (net.netid.clone(), net.domains.clone(), joined.clone());
         if active.is_file() && APPLIED.lock().ok().and_then(|g| g.clone()).is_some_and(|saved| saved == key) {
-            return Ok(());
+            return sync_stub(data_dir, &list, &[]);
         }
         let saved: Option<AutoDns> = fs::read_to_string(&auto_path).ok().and_then(|s| serde_json::from_str(&s).ok());
         if saved.is_none_or(|a| a.netid != net.netid) && !net.dns.is_empty() {
@@ -1633,17 +1702,19 @@ mod android {
         if let Ok(mut g) = APPLIED.lock() {
             *g = Some(key);
         }
-        Ok(())
+        sync_stub(data_dir, &list, &[])
     }
 
     pub fn watch(store: crate::settings::Store, data_dir: std::path::PathBuf) {
         let _ = std::thread::Builder::new().name("dns".into()).spawn(move || {
             let mut last_err = String::new();
+            let mut network = NetworkCheck::default();
             loop {
                 let (mode_text, servers_text) = store.with(|s| (s.dns_mode.clone(), s.dns_servers.clone()));
                 let mode = Mode::effective(&mode_text, &servers_text);
                 let entries = servers(&servers_text);
-                if let Err(e) = apply(&data_dir, mode, &entries) {
+                let ask_network = network.due(crate::mdns::current_lan_ipv4());
+                if let Err(e) = apply_checking(&data_dir, mode, &entries, ask_network) {
                     if e != last_err {
                         log::warn!("DNS: {e}");
                         last_err = e;
@@ -2098,5 +2169,27 @@ forward-zone:
             ["resolver", "setnetdns", "100", "lan", "1.1.1.1", "8.8.8.8"]
         );
         assert!(parse_android_dumpsys("Active default network: 100\n").is_none());
+    }
+
+    #[test]
+    fn dns_stub_follows_the_panel_and_the_network() {
+        let ips = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let network = ips(&["2001:db8::1", "192.168.1.1"]);
+        let custom = stub_text(&ips(&["fd00::53", "10.0.0.9"]), &network, None).unwrap();
+        assert_eq!(custom, "# из панели\nfd00::53\n10.0.0.9\n", "порядок из панели не меняется");
+        let auto = stub_text(&[], &network, Some(custom.clone())).unwrap();
+        assert_eq!(auto, "# от сети\n192.168.1.1\n2001:db8::1\n");
+        assert_eq!(stub_text(&[], &[], Some(auto.clone())), Some(auto), "до появления сети адреса остаются");
+        assert_eq!(stub_text(&[], &[], Some(custom)), None, "выбор панели после отмены не остаётся");
+        assert_eq!(stub_text(&[], &[], None), None);
+    }
+
+    #[test]
+    fn network_dns_is_asked_after_a_change_and_then_rarely() {
+        let home = Some(std::net::Ipv4Addr::new(192, 168, 1, 50));
+        let mut check = NetworkCheck::default();
+        assert!(!check.due(None), "без сети спрашивать нечего");
+        assert_eq!((0..60).filter(|_| check.due(home)).count(), 6 + 2);
+        assert!(check.due(Some(std::net::Ipv4Addr::new(10, 0, 0, 5))), "другая сеть — сразу");
     }
 }

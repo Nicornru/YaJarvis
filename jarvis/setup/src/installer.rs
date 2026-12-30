@@ -1457,6 +1457,21 @@ async fn install(State(app): State<App>, input: Result<Json<Install>, JsonReject
     let work = app.clone();
     app.start(async move { install_on(&work, input).await })
 }
+
+const ANDROID_UNINSTALL_SH: &str = r#"set -eu
+if [ -x /system/bin/busybox-smp ]; then pidof() { /system/bin/busybox-smp pidof "$@"; }; fi
+d=/data/local/jarvis
+if [ -x "$d/stop-max.sh" ]; then
+    sh "$d/stop-max.sh" --full || true
+else
+    for name in jarvisd dns-stub; do
+        for p in $(pidof "$name" 2>/dev/null || true); do kill "$p" 2>/dev/null || true; done
+    done
+    [ -x "$d/max-mic.sh" ] && sh "$d/max-mic.sh" off || true
+fi
+rm -rf "$d"
+echo gone"#;
+
 async fn uninstall(State(app): State<App>, input: Result<Json<Address>, JsonRejection>) -> Response {
     let Ok(Json(input)) = input else {
         return bad(INVALID_ADB_ADDRESS);
@@ -1474,19 +1489,7 @@ async fn uninstall(State(app): State<App>, input: Result<Json<Address>, JsonReje
             }
             if speaker.root {
                 work.log("Останавливаю YaJarvis и снимаю перехват микрофона…");
-                let script = r#"set -eu
-d=/data/local/jarvis
-if [ -x "$d/stop-max.sh" ]; then
-    sh "$d/stop-max.sh" --full || true
-else
-    for name in jarvisd dns-stub; do
-        for p in $(pidof "$name" 2>/dev/null || true); do kill "$p" 2>/dev/null || true; done
-    done
-    [ -x "$d/max-mic.sh" ] && sh "$d/max-mic.sh" off || true
-fi
-rm -rf "$d"
-echo gone"#;
-                work.conn_shell(&conn, script, speaker.su_bin.as_deref()).await?;
+                work.conn_shell(&conn, ANDROID_UNINSTALL_SH, speaker.su_bin.as_deref()).await?;
                 work.log("Готово. YaJarvis удалён с колонки без перезагрузки");
                 return Ok(String::new());
             }
@@ -2415,6 +2418,7 @@ fi"#
 d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
 mkdir -p "$data" /tmp/jarvisd
 chmod 755 /tmp/jarvisd
+if [ -x /system/bin/busybox-smp ]; then pidof() {{ /system/bin/busybox-smp pidof "$@"; }}; fi
 if [ -f "$d/jarvisd" ]; then
     cp -f "$d/jarvisd" "$d/jarvisd.prev"
 fi
@@ -2436,17 +2440,24 @@ done
 {backup_block}
 {seed_block}
 rm -f "$s/seed.json"
-if ! pidof dns-stub >/dev/null 2>&1; then
-    dns1=$(getprop net.dns1 2>/dev/null || true)
-    case "$dns1" in ''|*[!0-9.]*) dns1="" ;; *.*.*.*) ;; *) dns1="" ;; esac
-    if [ -z "$dns1" ]; then
-        dns1=$(ip route show default 2>/dev/null | awk '{{for (i=1;i<=NF;i++) if ($i=="via") {{print $(i+1); exit}}}}' || true)
-    fi
-    case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; *.*.*.*) ;; *) dns1="1.1.1.1" ;; esac
-    if [ "$dns1" = "1.1.1.1" ]; then dns2="8.8.8.8"; else dns2="1.1.1.1"; fi
-    setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
+for p in $(pidof dns-stub 2>/dev/null || true); do kill "$p" 2>/dev/null || true; done
+i=0
+while [ "$i" -lt 5 ] && pidof dns-stub >/dev/null 2>&1; do
+    i=$((i + 1))
     sleep 1
+done
+dns1=""
+for n in 1 2 3 4; do
+    v=$(getprop "net.dns$n" 2>/dev/null || true)
+    case "$v" in ''|*[!0-9.]*) ;; *.*.*.*) dns1="$v"; break ;; esac
+done
+if [ -z "$dns1" ]; then
+    dns1=$(ip route show default 2>/dev/null | awk '{{for (i=1;i<=NF;i++) if ($i=="via") {{print $(i+1); exit}}}}' || true)
 fi
+case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; *.*.*.*) ;; *) dns1="1.1.1.1" ;; esac
+if [ "$dns1" = "1.1.1.1" ]; then dns2="8.8.8.8"; else dns2="1.1.1.1"; fi
+setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
+sleep 1
 {mic_block}
 old=$(pidof jarvisd 2>/dev/null || true)
 if [ -n "$old" ]; then
@@ -2821,18 +2832,10 @@ async fn restore_on(
     result
 }
 
-async fn stage_restore_android(
-    app: &Setup,
-    conn: &ConnTarget,
-    su_bin: Option<&str>,
-    stage: &str,
-    temp: &Path,
-    backup: &StagedBackup,
-) -> Result<String, String> {
-    stage_backup_files_conn(app, conn, su_bin, "/data/local/jarvis/data", stage, temp, backup).await?;
-    app.log("Применяю данные на Android-колонке…");
-    let script = format!(
+fn android_restore_script(stage: &str) -> String {
+    format!(
         r#"set -eu
+if [ -x /system/bin/busybox-smp ]; then pidof() {{ /system/bin/busybox-smp pidof "$@"; }}; fi
 d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
 old=$(pidof jarvisd 2>/dev/null || true)
 if [ -n "$old" ]; then
@@ -2854,7 +2857,20 @@ chmod 600 "$data/settings.json" "$data/plugins.json" "$data/restore-plugins.json
 chmod 600 "$data"/plugins-data/*.json "$data"/plugins/*/data.json 2>/dev/null || true
 sync
 setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &"#
-    );
+    )
+}
+
+async fn stage_restore_android(
+    app: &Setup,
+    conn: &ConnTarget,
+    su_bin: Option<&str>,
+    stage: &str,
+    temp: &Path,
+    backup: &StagedBackup,
+) -> Result<String, String> {
+    stage_backup_files_conn(app, conn, su_bin, "/data/local/jarvis/data", stage, temp, backup).await?;
+    app.log("Применяю данные на Android-колонке…");
+    let script = android_restore_script(stage);
     run_script_conn(app, conn, su_bin, stage, temp, "restore-android.sh", &script).await?;
     let url = format!("http://{}:8080/", conn.addr.ip());
     if app.skip_panel_check {
@@ -3780,12 +3796,32 @@ mod mic_and_script_tests {
         assert!(!bad_arch.problems.is_empty());
     }
 
+    // На Android 6 pidof из toybox печатает номера всех процессов на любое имя, а сценарии их завершают.
+    #[test]
+    fn station1_scripts_wrap_pidof_before_first_use() {
+        let wrap = r#"if [ -x /system/bin/busybox-smp ]; then pidof() { /system/bin/busybox-smp pidof "$@"; }; fi"#;
+        let stage = "/data/local/tmp/s";
+        let install = android_install_script(stage, "station1-root", false, false, false, true);
+        for (name, script) in [
+            ("установка", install.as_str()),
+            ("удаление", ANDROID_UNINSTALL_SH),
+            ("восстановление", android_restore_script(stage).as_str()),
+        ] {
+            let at = script.find(wrap).unwrap_or_else(|| panic!("{name}: нет обёртки pidof"));
+            assert!(!script[..at].contains("pidof"), "{name}: pidof вызван до обёртки");
+            assert!(script[at + wrap.len()..].contains("$(pidof "), "{name}: pidof больше не нужен");
+        }
+        let linux = install_script("/tmp/s", "arm64", &"a".repeat(64), "0.10.16", true).unwrap();
+        assert!(!linux.contains("busybox-smp"));
+    }
+
     #[test]
     fn android_install_script_never_modifies_system_or_autostart() {
         let with_mic = android_install_script("/data/local/tmp/s", "max-root", true, true, false, true);
         assert!(with_mic.contains("max-mic.sh\" on"));
         assert!(with_mic.contains("/data/local/jarvis"));
-        assert!(with_mic.contains("dns-stub"));
+        assert!(with_mic.contains("dns-stub\" \"$dns1\" \"$dns2\""));
+        assert!(!with_mic.contains("if ! pidof dns-stub"), "после обновления нужен новый dns-stub, а не прежний");
         assert!(with_mic.contains("seed.json"));
         assert!(!with_mic.contains("remount,rw"));
         assert!(!with_mic.contains("/etc/init.d"));

@@ -1,8 +1,12 @@
 /*
- * Minimal RAM-only local DNS forwarder (127.0.0.1:53 -> upstream IPv4:53)
+ * Minimal local DNS forwarder (127.0.0.1:53 -> upstream:53)
  * for musl static binaries on Android when /etc/resolv.conf is absent.
  *
- * Usage: dns-stub <upstream_ipv4> [fallback_ipv4]
+ * Usage: dns-stub [-f file] <upstream_ip> [fallback_ip]
+ *
+ * The core writes the servers chosen in the panel (or given by the network) to the file,
+ * <directory of dns-stub>/data/dns/upstream by default. It is checked every second, so a change
+ * needs no restart. The command line servers are used while the file is missing or has no address.
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -17,32 +21,47 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 #define MAX_SLOTS 64
 #define TIMEOUT_MS 3000
+#define STEP_MS 1500
+#define FILE_CHECK_MS 1000
+#define MAX_UP 4
 #define DNS_MAX_UDP 4096
 
 typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t len;
+} up_t;
+
+typedef struct {
+    up_t v[MAX_UP];
+    int n;
+} ups_t;
+
+typedef struct {
     int fd;
+    int family;
+    int next; /* index of the upstream to ask after this one */
     struct sockaddr_in client;
     socklen_t client_len;
     int64_t deadline_ms;
     uint16_t id;
-    int tried_fallback;
     uint8_t query[DNS_MAX_UDP];
     size_t query_len;
 } slot_t;
 
 typedef struct {
     int cfd;
-    struct sockaddr_in up[2];
-    int up_count;
+    ups_t ups;
 } tcp_arg_t;
 
 static volatile sig_atomic_t g_stop = 0;
 static slot_t g_slots[MAX_SLOTS];
+static ups_t g_ups;
 
 static void on_sig(int s) { (void)s; g_stop = 1; }
 
@@ -57,6 +76,104 @@ static void close_slot(int i) {
         close(g_slots[i].fd);
         g_slots[i].fd = -1;
     }
+}
+
+/* Loopback is refused: a query sent to ourselves would circle forever. */
+static int parse_ip(const char *text, up_t *u) {
+    memset(u, 0, sizeof *u);
+    struct sockaddr_in *v4 = (struct sockaddr_in *)&u->addr;
+    if (inet_pton(AF_INET, text, &v4->sin_addr) == 1) {
+        uint32_t ip = ntohl(v4->sin_addr.s_addr);
+        if (ip == 0 || ip >> 24 == 127) return 0;
+        v4->sin_family = AF_INET;
+        v4->sin_port = htons(53);
+        u->len = sizeof *v4;
+        return 1;
+    }
+    struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)&u->addr;
+    if (inet_pton(AF_INET6, text, &v6->sin6_addr) == 1) {
+        if (IN6_IS_ADDR_LOOPBACK(&v6->sin6_addr) || IN6_IS_ADDR_UNSPECIFIED(&v6->sin6_addr) ||
+            IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr)) return 0;
+        v6->sin6_family = AF_INET6;
+        v6->sin6_port = htons(53);
+        u->len = sizeof *v6;
+        return 1;
+    }
+    return 0;
+}
+
+static int add_up(ups_t *list, const char *text) {
+    up_t u;
+    if (list->n >= MAX_UP || !parse_ip(text, &u)) return 0;
+    for (int i = 0; i < list->n; i++)
+        if (memcmp(&list->v[i].addr, &u.addr, sizeof u.addr) == 0) return 1;
+    list->v[list->n++] = u;
+    return 1;
+}
+
+static void read_ups(const char *path, ups_t *list) {
+    char line[256];
+    FILE *f = fopen(path, "re");
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        if (line[0] == '#') continue;
+        char *save = NULL;
+        for (char *t = strtok_r(line, " ,\t\r\n", &save); t; t = strtok_r(NULL, " ,\t\r\n", &save))
+            add_up(list, t);
+    }
+    fclose(f);
+}
+
+static void say_ups(const char *what) {
+    char ip[INET6_ADDRSTRLEN];
+    fprintf(stderr, "dns-stub: %s", what);
+    for (int i = 0; i < g_ups.n; i++) {
+        const struct sockaddr *a = (const struct sockaddr *)&g_ups.v[i].addr;
+        const void *raw = a->sa_family == AF_INET ? (const void *)&((const struct sockaddr_in *)a)->sin_addr
+                                                  : (const void *)&((const struct sockaddr_in6 *)a)->sin6_addr;
+        fprintf(stderr, "%s%s", i ? " / " : " ", inet_ntop(a->sa_family, raw, ip, sizeof ip) ? ip : "?");
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
+/* Takes the servers from the file when it has changed. Returns 1 if the list is different now. */
+static int refresh_ups(const char *path, const ups_t *given) {
+    static struct stat seen;
+    static int known = -1;
+    struct stat st;
+    int have = stat(path, &st) == 0;
+    if (have == known && (!have || (st.st_ino == seen.st_ino && st.st_size == seen.st_size &&
+                                    st.st_mtim.tv_sec == seen.st_mtim.tv_sec &&
+                                    st.st_mtim.tv_nsec == seen.st_mtim.tv_nsec))) return 0;
+    known = have;
+    if (have) seen = st;
+    ups_t next;
+    memset(&next, 0, sizeof next);
+    if (have) read_ups(path, &next);
+    if (next.n == 0) next = *given;
+    if (memcmp(&next, &g_ups, sizeof next) == 0) return 0;
+    g_ups = next;
+    return 1;
+}
+
+/* Sends the query to the next upstream that accepts it. Returns 0 when none is left. */
+static int ask_next(slot_t *s, int64_t now) {
+    while (s->next < g_ups.n) {
+        const up_t *u = &g_ups.v[s->next++];
+        if (s->fd < 0 || s->family != u->addr.ss_family) {
+            int fd = socket(u->addr.ss_family, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+            if (fd < 0) continue;
+            if (s->fd >= 0) close(s->fd);
+            s->fd = fd;
+            s->family = u->addr.ss_family;
+        }
+        if (sendto(s->fd, s->query, s->query_len, MSG_DONTWAIT, (const struct sockaddr *)&u->addr, u->len) >= 0) {
+            s->deadline_ms = now + (s->next < g_ups.n ? STEP_MS : TIMEOUT_MS);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static ssize_t read_exact(int fd, uint8_t *buf, size_t n) {
@@ -84,8 +201,7 @@ static int write_exact(int fd, const uint8_t *buf, size_t n) {
 static void *tcp_worker(void *p) {
     tcp_arg_t *arg = (tcp_arg_t *)p;
     int cfd = arg->cfd;
-    struct sockaddr_in ups[2] = { arg->up[0], arg->up[1] };
-    int up_count = arg->up_count;
+    ups_t ups = arg->ups;
     free(arg);
 
     struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
@@ -104,12 +220,12 @@ static void *tcp_worker(void *p) {
         free(buf); close(cfd); return NULL;
     }
 
-    for (int u = 0; u < up_count; u++) {
-        int ufd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    for (int u = 0; u < ups.n; u++) {
+        int ufd = socket(ups.v[u].addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (ufd < 0) continue;
         setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         setsockopt(ufd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-        if (connect(ufd, (struct sockaddr *)&ups[u], sizeof ups[u]) == 0 &&
+        if (connect(ufd, (struct sockaddr *)&ups.v[u].addr, ups.v[u].len) == 0 &&
             write_exact(ufd, buf, qlen + 2) == 0 &&
             read_exact(ufd, lenbuf, 2) == 2) {
             size_t rlen = ((size_t)lenbuf[0] << 8) | lenbuf[1];
@@ -135,27 +251,31 @@ static void *tcp_worker(void *p) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "usage: %s <upstream_ipv4> [fallback_ipv4]\n", argv[0]);
+    char file[512] = "";
+    int first = 1;
+    if (argc > 2 && strcmp(argv[1], "-f") == 0) {
+        snprintf(file, sizeof file, "%s", argv[2]);
+        first = 3;
+    } else {
+        ssize_t n = readlink("/proc/self/exe", file, sizeof file - 1);
+        file[n > 0 ? n : 0] = 0;
+        char *slash = strrchr(file, '/');
+        size_t dir = slash ? (size_t)(slash - file) : 0;
+        snprintf(file + dir, sizeof file - dir, "/data/dns/upstream");
+    }
+    if (argc - first < 1 || argc - first > 2) {
+        fprintf(stderr, "usage: %s [-f file] <upstream_ip> [fallback_ip]\n", argv[0]);
         return 2;
     }
 
-    struct sockaddr_in ups[2];
-    memset(ups, 0, sizeof ups);
-    ups[0].sin_family = AF_INET;
-    ups[0].sin_port = htons(53);
-    if (inet_pton(AF_INET, argv[1], &ups[0].sin_addr) != 1) {
-        fprintf(stderr, "dns-stub: invalid upstream IPv4: %s\n", argv[1]);
+    ups_t given;
+    memset(&given, 0, sizeof given);
+    if (!add_up(&given, argv[first])) {
+        fprintf(stderr, "dns-stub: invalid upstream address: %s\n", argv[first]);
         return 2;
     }
-    const char *fb = argc == 3 ? argv[2] : "1.1.1.1";
-    int up_count = 1;
-    ups[1].sin_family = AF_INET;
-    ups[1].sin_port = htons(53);
-    if (inet_pton(AF_INET, fb, &ups[1].sin_addr) == 1 &&
-        ups[1].sin_addr.s_addr != ups[0].sin_addr.s_addr) {
-        up_count = 2;
-    }
+    add_up(&given, argc - first == 2 ? argv[first + 1] : "1.1.1.1");
+    refresh_ups(file, &given);
 
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -187,16 +307,19 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    fprintf(stderr, "dns-stub: listening 127.0.0.1:53 -> %s%s%s\n",
-            argv[1], up_count > 1 ? " / " : "", up_count > 1 ? fb : "");
-    fflush(stderr);
+    say_ups("listening 127.0.0.1:53 ->");
 
     uint8_t pkt[DNS_MAX_UDP];
     struct pollfd pfds[2 + MAX_SLOTS];
     int slot_idx[MAX_SLOTS];
+    int64_t checked = now_ms();
 
     while (!g_stop) {
         int64_t now = now_ms();
+        if (now - checked >= FILE_CHECK_MS) {
+            checked = now;
+            if (refresh_ups(file, &given)) say_ups("upstream changed ->");
+        }
         int nfds = 0;
         pfds[nfds++] = (struct pollfd){ .fd = udp_fd, .events = POLLIN, .revents = 0 };
         pfds[nfds++] = (struct pollfd){ .fd = tcp_fd, .events = POLLIN, .revents = 0 };
@@ -204,16 +327,9 @@ int main(int argc, char **argv) {
         int ns = 0;
         for (int i = 0; i < MAX_SLOTS; i++) {
             if (g_slots[i].fd < 0) continue;
-            if (now >= g_slots[i].deadline_ms) {
-                if (up_count > 1 && !g_slots[i].tried_fallback) {
-                    g_slots[i].tried_fallback = 1;
-                    g_slots[i].deadline_ms = now + TIMEOUT_MS;
-                    (void)sendto(g_slots[i].fd, g_slots[i].query, g_slots[i].query_len,
-                                 MSG_DONTWAIT, (struct sockaddr *)&ups[1], sizeof ups[1]);
-                } else {
-                    close_slot(i);
-                    continue;
-                }
+            if (now >= g_slots[i].deadline_ms && !ask_next(&g_slots[i], now)) {
+                close_slot(i);
+                continue;
             }
             slot_idx[ns++] = i;
             pfds[nfds++] = (struct pollfd){ .fd = g_slots[i].fd, .events = POLLIN, .revents = 0 };
@@ -241,20 +357,14 @@ int main(int argc, char **argv) {
                 }
                 if (chosen < 0) { close_slot(oldest); chosen = oldest; }
 
-                int ufd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-                if (ufd < 0) continue;
-                g_slots[chosen].fd = ufd;
-                g_slots[chosen].client = cli;
-                g_slots[chosen].client_len = clen;
-                g_slots[chosen].deadline_ms = now + (up_count > 1 ? 1500 : TIMEOUT_MS);
-                g_slots[chosen].id = (uint16_t)(((uint16_t)pkt[0] << 8) | pkt[1]);
-                g_slots[chosen].tried_fallback = 0;
-                memcpy(g_slots[chosen].query, pkt, (size_t)n);
-                g_slots[chosen].query_len = (size_t)n;
-                if (sendto(ufd, pkt, (size_t)n, MSG_DONTWAIT,
-                           (struct sockaddr *)&ups[0], sizeof ups[0]) < 0) {
-                    close_slot(chosen);
-                }
+                slot_t *s = &g_slots[chosen];
+                s->client = cli;
+                s->client_len = clen;
+                s->id = (uint16_t)(((uint16_t)pkt[0] << 8) | pkt[1]);
+                s->next = 0;
+                memcpy(s->query, pkt, (size_t)n);
+                s->query_len = (size_t)n;
+                if (!ask_next(s, now)) close_slot(chosen);
             }
         }
 
@@ -265,9 +375,7 @@ int main(int argc, char **argv) {
                 tcp_arg_t *arg = malloc(sizeof *arg);
                 if (!arg) { close(cfd); continue; }
                 arg->cfd = cfd;
-                arg->up[0] = ups[0];
-                arg->up[1] = ups[1];
-                arg->up_count = up_count;
+                arg->ups = g_ups;
                 pthread_t th;
                 pthread_attr_t attr;
                 pthread_attr_init(&attr);
