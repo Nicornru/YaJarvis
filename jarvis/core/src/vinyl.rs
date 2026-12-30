@@ -1,5 +1,6 @@
-//! Винил-режим: кольцо колонки становится пластинкой. Крутят кольцо — музыка идёт под рукой
-//! вперёд или назад с той же скоростью, отпустили — пластинка раскручивается и играет дальше.
+//! Винил-режим: кольцо колонки работает как мягкий DJ-джог. Крутят по часовой — музыка плавно
+//! ускоряется, против часовой — плавно замедляется вплоть до остановки (без отката назад),
+//! отпустили — пластинка плавно возвращается к обычной скорости.
 //!
 //! `Deck` стоит в потоке музыки всегда. Пока кольцо не трогали, он отдаёт звук отсчёт в отсчёт.
 //! Кольцо слушаем только в самом режиме и забираем себе целиком: иначе оно заодно меняло бы громкость.
@@ -17,20 +18,20 @@ const KEEP: usize = 30 * RATE as usize;
 const BLOCK: usize = 240;
 /// Кусок без руки: кадр mp3 проходит целиком, как без пластинки.
 const WHOLE: usize = 4 * 1152;
-/// Кольцо замерло — рука ещё держит пластинку, потом отпускает.
-const HOLD: f64 = 0.17 * RATE;
-/// Раскрутка после руки (момент мотора), постоянная времени.
-const SPIN_UP: f64 = 0.085 * RATE;
-/// Плавный возврат скорости после толчка вперёд.
-const COAST_DOWN: f64 = 0.065 * RATE;
-/// Скорость сглажена, иначе каждый щелчок кольца слышен.
-const INERTIA: f64 = 0.0038 * RATE;
-/// Быстрее пластинку рукой не разогнать.
-const FASTEST: f64 = 8.0;
-/// Первый шаг: темп руки ещё неизвестен.
-const FIRST_STEP: f64 = 0.062 * RATE;
-const SLOWEST_STEP: f64 = 0.16 * RATE;
-const QUICKEST_STEP: f64 = 0.008 * RATE;
+/// Кольцо замерло — рука ещё держит выбранную скорость, потом отпускает.
+const HOLD: f64 = 0.24 * RATE;
+/// Раскрутка после замедления (момент мотора), постоянная времени.
+const SPIN_UP: f64 = 0.14 * RATE;
+/// Плавный возврат скорости после ускорения.
+const COAST_DOWN: f64 = 0.10 * RATE;
+/// Скорость сглажена, чтобы каждый щелчок кольца переходил мягко и без ступенек.
+const INERTIA: f64 = 0.018 * RATE;
+/// На сколько меняется скорость за один щелчок кольца (~5× мягче прежнего).
+const CLICK_SPEED: f64 = 0.12;
+/// Назад музыка не откатывается: минимум — полная остановка.
+const MIN_SPEED: f64 = 0.0;
+/// Потолок ускорения: укладывается в запас буфера вперёд.
+const MAX_SPEED: f64 = 2.6;
 /// Шорох иглы под рукой.
 const NEEDLE: f32 = 0.026;
 /// Плавный вход/выход аналоговой окраски винила (~30 мс), без щелчков.
@@ -57,11 +58,10 @@ impl Visual {
 enum Platter {
     /// Крутится сама, скорость ровно единица.
     Free,
-    /// Рука держит или тянет пластинку (назад или скретч туда-обратно).
-    Hand,
-    /// Подкрутка по ходу пластинки: скорость прибавляется поверх 1.0x без торможения в тишину.
-    Nudge,
-    SpinUp,
+    /// Рука подкручивает или притормаживает пластинку (`goal_speed` в `0.0..=MAX_SPEED`).
+    Jog,
+    /// Руку убрали: плавный возврат к обычной скорости `1.0x`.
+    Return,
 }
 
 pub struct Deck {
@@ -69,13 +69,12 @@ pub struct Deck {
     head: f64,
     platter: Platter,
     speed: f64,
-    /// Куда рука уже довела пластинку и за сколько отсчётов туда доехать.
-    target: f64,
-    travel: f64,
+    /// Целевая скорость, заданная кольцом (никогда не отрицательная).
+    goal_speed: f64,
     since_step: f64,
     noise: u32,
     hiss: (f32, f32),
-    /// Аналоговый фильтр при торможении/разгоне, акцент иглы при скретче и мягкий треск.
+    /// Аналоговый фильтр при торможении/разгоне, акцент середины и мягкий треск.
     lp: (f32, f32),
     bp_fast: (f32, f32),
     bp_slow: (f32, f32),
@@ -83,7 +82,6 @@ pub struct Deck {
     crackle_sign: f32,
     active: bool,
     active_env: f32,
-    prev_speed_sign: i8,
     keep: usize,
     /// Сколько музыки уже забыто: вместе с `head` даёт место на пластинке.
     forgotten: f64,
@@ -97,8 +95,7 @@ impl Deck {
             head: 0.0,
             platter: Platter::Free,
             speed: 1.0,
-            target: 0.0,
-            travel: 0.0,
+            goal_speed: 1.0,
             since_step: 0.0,
             noise: 0x9e37_79b9,
             hiss: (0.0, 0.0),
@@ -109,7 +106,6 @@ impl Deck {
             crackle_sign: 1.0,
             active: false,
             active_env: 0.0,
-            prev_speed_sign: 1,
             keep: if remembers { KEEP } else { 0 },
             forgotten: 0.0,
         }
@@ -138,7 +134,6 @@ impl Deck {
         if old > 0 {
             self.music.drain(..old);
             self.head -= old as f64;
-            self.target -= old as f64;
             self.forgotten += old as f64;
         }
         self.music.extend(music);
@@ -159,38 +154,19 @@ impl Deck {
         self.platter != Platter::Free
     }
 
-    /// `seconds` — на сколько музыки повернули, со знаком.
+    /// `seconds` — поворот кольца в секундах шага (знак задаёт ускорение или замедление).
     pub fn turn(&mut self, seconds: f64) {
         if !seconds.is_finite() || seconds == 0.0 || self.keep == 0 {
             return;
         }
-        if seconds > 0.0 && self.platter != Platter::Hand {
-            let pace = if self.platter == Platter::Nudge {
-                self.since_step.clamp(QUICKEST_STEP, SLOWEST_STEP)
-            } else {
-                FIRST_STEP
-            };
-            let base = if self.platter == Platter::Nudge {
-                self.target.max(self.head)
-            } else {
-                self.head
-            };
-            self.platter = Platter::Nudge;
-            let max_ahead = self.head + 2.0 * RATE;
-            self.target = (base + pace + seconds * RATE).min(max_ahead);
-            self.travel = (pace * 1.38).max(0.062 * RATE);
-            self.since_step = 0.0;
-            return;
-        }
-        let pace = if self.platter == Platter::Hand {
-            self.since_step.clamp(QUICKEST_STEP, SLOWEST_STEP)
-        } else {
-            self.platter = Platter::Hand;
-            self.target = self.head;
-            FIRST_STEP
+        let clicks = seconds / STEP;
+        let base = match self.platter {
+            Platter::Jog => self.goal_speed,
+            Platter::Free => 1.0,
+            Platter::Return => self.speed,
         };
-        self.target = (self.target + seconds * RATE).max(0.0);
-        self.travel = pace * 1.30;
+        self.goal_speed = (base + clicks * CLICK_SPEED).clamp(MIN_SPEED, MAX_SPEED);
+        self.platter = Platter::Jog;
         self.since_step = 0.0;
     }
 
@@ -272,38 +248,25 @@ impl Deck {
         }
 
         let (goal, inertia) = match self.platter {
-            Platter::Hand if self.travel > 0.0 => {
-                let speed = (self.target - self.head) / self.travel.max(INERTIA);
-                (speed.clamp(-FASTEST, FASTEST), INERTIA)
-            }
-            Platter::Hand => (0.0, INERTIA),
-            Platter::Nudge if self.travel > 0.0 => {
-                let speed = (self.target - self.head) / self.travel.max(INERTIA);
-                (speed.clamp(1.05, FASTEST), INERTIA)
-            }
-            Platter::Nudge => (1.0, COAST_DOWN),
-            Platter::SpinUp if self.speed > 1.0 => (1.0, COAST_DOWN),
-            _ => (1.0, SPIN_UP),
+            Platter::Jog => (self.goal_speed, INERTIA),
+            Platter::Return if self.speed > 1.0 => (1.0, COAST_DOWN),
+            Platter::Return => (1.0, SPIN_UP),
+            Platter::Free => unreachable!(),
         };
-        let speed = self.speed + (goal - self.speed) / inertia;
+        let speed = (self.speed + (goal - self.speed) / inertia).clamp(MIN_SPEED, MAX_SPEED);
         // Дальше полученной музыки не уехать: ждём, пока поток принесёт ещё.
-        if self.head + speed.max(0.0) + 3.0 >= self.music.len() as f64 {
+        if self.head + speed + 3.0 >= self.music.len() as f64 {
             return None;
         }
-        let cur_sign: i8 = if speed < -0.05 { -1 } else if speed > 0.05 { 1 } else { 0 };
-        let flipped = cur_sign != 0 && self.prev_speed_sign != 0 && cur_sign != self.prev_speed_sign;
-        if cur_sign != 0 {
-            self.prev_speed_sign = cur_sign;
-        }
         self.speed = speed;
-        let next = (self.head + speed).max(0.0);
+        let next = self.head + speed;
         let mut frame = self.sample(self.head, next);
         self.head = next;
-        let drag = speed.abs();
+        let drag = speed;
 
         // Динамический тёплый фильтр: при торможении к нулю верх мягко темнеет, как на ленте/виниле.
         let lp_alpha = if drag < 0.94 {
-            (0.12 + 0.88 * (drag / 0.94)).clamp(0.12, 1.0) as f32
+            (0.14 + 0.86 * (drag / 0.94)).clamp(0.14, 1.0) as f32
         } else {
             1.0
         };
@@ -311,50 +274,47 @@ impl Deck {
         self.lp.1 += (frame.1 - self.lp.1) * lp_alpha;
         frame = self.lp;
 
-        // Акцент середины картриджа при активном скретче/ускорении.
-        let scratch_amt = (speed - 1.0).abs().max(if speed < 0.0 { 1.0 } else { 0.0 });
-        if scratch_amt > 0.25 {
+        // Лёгкий акцент середины при заметном ускорении или замедлении.
+        let bend_amt = (speed - 1.0).abs();
+        if bend_amt > 0.25 {
             self.bp_fast.0 += (frame.0 - self.bp_fast.0) * 0.34;
             self.bp_fast.1 += (frame.1 - self.bp_fast.1) * 0.34;
             self.bp_slow.0 += (frame.0 - self.bp_slow.0) * 0.12;
             self.bp_slow.1 += (frame.1 - self.bp_slow.1) * 0.12;
-            let k = ((scratch_amt - 0.25) / 2.2).clamp(0.0, 1.0) as f32 * 0.28;
+            let k = ((bend_amt - 0.25) / 1.6).clamp(0.0, 1.0) as f32 * 0.22;
             frame.0 += (self.bp_fast.0 - self.bp_slow.0) * k;
             frame.1 += (self.bp_fast.1 - self.bp_slow.1) * k;
         }
 
-        // Головка отдаёт звук по скорости канавки: медленно — тише, но плотно; стоит — тишина.
-        let level = drag.powf(0.45).min(1.0) as f32;
+        // Головка отдаёт звук по скорости канавки: на 0.5x остаётся плотным, к 0.0x чисто уходит в тишину.
+        let level = if drag < 0.03 {
+            (drag / 0.03) * 0.03_f64.powf(0.35)
+        } else {
+            drag.powf(0.35)
+        }
+        .min(1.0) as f32;
         frame.0 *= level;
         frame.1 *= level;
 
         if self.active_env > 0.0005 {
-            let tex = self.crackle() * self.active_env;
+            let tex = self.crackle() * self.active_env * (speed / 0.15).clamp(0.0, 1.0) as f32;
             frame.0 += tex;
             frame.1 += tex;
         }
 
-        if matches!(self.platter, Platter::Hand | Platter::Nudge) {
-            // Когда пластинка стоит под рукой, игла не движется по канавке — тишина.
-            let scrape = if self.platter == Platter::Nudge {
-                (speed - 1.0).abs().min(3.5) as f32 * NEEDLE
-            } else {
-                drag.min(3.5) as f32 * NEEDLE
-            };
-            let transient = if flipped { 0.035 } else { 0.0 };
-            let hiss = self.needle() * (scrape + transient);
+        if self.platter == Platter::Jog {
+            let scrape = ((speed - 1.0).abs() * speed.min(1.0)).min(2.0) as f32 * (NEEDLE * 0.65);
+            let hiss = self.needle() * scrape;
             frame.0 += hiss;
             frame.1 += hiss;
-            self.travel -= 1.0;
             self.since_step += 1.0;
-            if self.platter == Platter::Nudge && self.travel <= 0.0 {
-                self.platter = Platter::SpinUp;
-            } else if self.platter == Platter::Hand && self.since_step > HOLD {
-                self.platter = Platter::SpinUp;
+            if self.since_step > HOLD {
+                self.platter = Platter::Return;
             }
         } else if (self.speed - 1.0).abs() < 0.002 {
             self.platter = Platter::Free;
             self.speed = 1.0;
+            self.goal_speed = 1.0;
             self.head = self.head.round();
         }
         frame.0 = Self::soft_clip(frame.0);
@@ -365,7 +325,7 @@ impl Deck {
     /// Звук между двумя положениями иглы. Быстрее обычного — среднее по пройденной канавке,
     /// иначе верх сворачивается в свист.
     fn sample(&self, from: f64, to: f64) -> Frame {
-        let taps = (to - from).abs().ceil().clamp(1.0, FASTEST) as usize;
+        let taps = (to - from).abs().ceil().clamp(1.0, MAX_SPEED.ceil()) as usize;
         let mut sum = (0.0, 0.0);
         for tap in 0..taps {
             let frame = self.at(from + (to - from) * tap as f64 / taps as f64);
@@ -716,42 +676,111 @@ mod tests {
         assert!(deck.music.len() <= KEEP + 2 * 1152);
     }
 
-    /// Рука крутит назад десять щелчков в секунду по 75 мс: музыка идёт назад со скоростью 0,75.
+    /// Против часовой пластинка только плавно замедляется, никогда не откатывая назад.
     #[test]
-    fn turning_back_plays_backwards_at_the_speed_of_the_hand() {
+    fn turning_back_slows_down_without_reversing() {
         let mut deck = Deck::new(true);
         let mut at = 0;
-        run(&mut deck, &mut at, 2.0, ramp, |_| 0.0);
-        let mut next = 0.0;
-        let before = deck.head;
-        run(&mut deck, &mut at, 1.0, ramp, |t| {
-            if t >= next { next += 0.1; -0.075 } else { 0.0 }
-        });
-        let moved = (deck.head - before) / RATE;
-        assert!((moved + 0.75).abs() < 0.08, "{moved}");
-        assert!((deck.place() - before / RATE - moved).abs() < 1e-6, "метка на экране идёт за рукой");
-        assert!(deck.touched());
-        // Ровная рука — ровная скорость, без толчка на каждом щелчке.
-        let mut speeds = Vec::new();
-        run(&mut deck, &mut at, 0.4, ramp, |t| if t >= next - 1.0 { next += 0.1; -0.075 } else { 0.0 });
-        for _ in 0..40 {
-            speeds.push(deck.speed);
-            let mut out = Vec::new();
-            deck.play(&mut out);
+        run(&mut deck, &mut at, 1.5, ramp, |_| 0.0);
+        for _ in 0..80 {
+            deck.push(&ramp(at, 1152));
+            at += 1152;
         }
-        assert!(speeds[0] < -0.5, "{speeds:?}");
+        let mut prev_place = deck.place();
+        let mut out = Vec::new();
+        deck.turn(-STEP);
+        for _ in 0..24 {
+            assert!(deck.play(&mut out));
+            assert!(deck.speed() >= 0.0, "скорость не должна быть отрицательной: {}", deck.speed());
+            let now_place = deck.place();
+            assert!(now_place >= prev_place, "назад не откатывается: {prev_place} -> {now_place}");
+            prev_place = now_place;
+        }
+        assert!(
+            (0.84..0.93).contains(&deck.speed()),
+            "1 щелчок против часовой должен мягко замедлять: {}",
+            deck.speed()
+        );
+        assert!(deck.touched());
+
+        for _ in 0..4 {
+            deck.turn(-STEP);
+        }
+        for _ in 0..24 {
+            assert!(deck.play(&mut out));
+            assert!(deck.speed() >= 0.0);
+            let now_place = deck.place();
+            assert!(now_place >= prev_place);
+            prev_place = now_place;
+        }
+        assert!(
+            (0.35..0.50).contains(&deck.speed()),
+            "5 щелчков против часовой: {}",
+            deck.speed()
+        );
+
+        for _ in 0..7 {
+            deck.turn(-STEP);
+        }
+        for _ in 0..24 {
+            assert!(deck.play(&mut out));
+            assert!(deck.speed() >= 0.0);
+            let now_place = deck.place();
+            assert!(now_place >= prev_place);
+            prev_place = now_place;
+        }
+        assert!(
+            deck.speed() < 0.05,
+            "12 щелчков против часовой должны тормозить почти до нуля: {}",
+            deck.speed()
+        );
     }
 
     #[test]
-    fn turning_forward_skips_ahead() {
+    fn turning_forward_gently_speeds_up_with_lower_sensitivity() {
         let mut deck = Deck::new(true);
         let mut at = 0;
-        run(&mut deck, &mut at, 1.0, ramp, |_| 0.0);
-        let (before, mut next) = (deck.place(), 0.0);
-        run(&mut deck, &mut at, 0.5, ramp, |t| if t >= next { next += 0.025; 0.075 } else { 0.0 });
-        let moved = deck.place() - before;
-        // Подкрутка вперёд прибавляется поверх обычной скорости: уходит дальше, чем за 0.5 с.
-        assert!(moved > 1.2, "{moved}");
+        run(&mut deck, &mut at, 1.0, tone, |_| 0.0);
+        for _ in 0..200 {
+            deck.push(&tone(at, 1152));
+            at += 1152;
+        }
+        let mut out = Vec::new();
+        deck.turn(STEP);
+        let mut max_one = 1.0f64;
+        for _ in 0..24 {
+            assert!(deck.play(&mut out));
+            max_one = max_one.max(deck.speed());
+        }
+        assert!(
+            (1.08..1.16).contains(&max_one),
+            "1 щелчок по часовой должен мягко ускорять (~5x ниже чувствительность): {max_one}"
+        );
+
+        for _ in 0..5 {
+            deck.turn(STEP);
+        }
+        let mut max_six = max_one;
+        for _ in 0..24 {
+            assert!(deck.play(&mut out));
+            max_six = max_six.max(deck.speed());
+        }
+        assert!(
+            (1.65..1.80).contains(&max_six),
+            "6 щелчков по часовой: {max_six}"
+        );
+
+        for _ in 0..19 {
+            deck.turn(STEP);
+        }
+        for _ in 0..30 {
+            assert!(deck.play(&mut out));
+        }
+        assert!(
+            deck.speed() <= MAX_SPEED + 1e-6 && deck.speed() > MAX_SPEED - 0.05,
+            "потолок ускорения: {}",
+            deck.speed()
+        );
     }
 
     #[test]
@@ -759,30 +788,28 @@ mod tests {
         let mut deck = Deck::new(true);
         let mut at = 0;
         run(&mut deck, &mut at, 1.5, tone, |_| 0.0);
-        // Предварительно даём немного буфера впереди, как это делает lookahead в mp3_stream.
-        for _ in 0..40 {
+        for _ in 0..80 {
             deck.push(&tone(at, 1152));
             at += 1152;
         }
-        let mut once = true;
+        for _ in 0..3 {
+            deck.turn(STEP);
+        }
         let mut max_speed = 1.0f64;
         let mut min_speed = 1.0f64;
         let mut out = Vec::new();
-        for _ in 0..80 {
-            if std::mem::take(&mut once) {
-                deck.turn(0.075);
-            }
+        for _ in 0..180 {
             deck.play(&mut out);
             max_speed = max_speed.max(deck.speed());
             min_speed = min_speed.min(deck.speed());
-            if deck.behind() < 0.5 {
+            if deck.behind() < 0.8 {
                 deck.push(&tone(at, 1152));
                 at += 1152;
             }
         }
-        assert!(max_speed > 1.35, "подкрутка вперёд должна ускорять: max={max_speed}");
+        assert!(max_speed > 1.28, "подкрутка вперёд должна ускорять: max={max_speed}");
         assert!(min_speed >= 0.99, "подкрутка вперёд не должна тормозить в тишину: min={min_speed}");
-        assert!((deck.speed() - 1.0).abs() < 0.15, "должна плавно вернуться к 1.0x: end={}", deck.speed());
+        assert!((deck.speed() - 1.0).abs() < 0.05, "должна плавно вернуться к 1.0x: end={}", deck.speed());
     }
 
     #[test]
@@ -795,11 +822,11 @@ mod tests {
         assert_eq!(out.len(), BLOCK);
         let now = Instant::now();
         let generation = engage(STEP, IDLE, now);
-        let (on, _) = sync_deck(0.45, -1.5, true);
+        let (on, _) = sync_deck(0.45, 0.55, true);
         assert!(on);
         let vis = visual().unwrap();
         assert!((vis.turn - 0.25).abs() < 1e-9);
-        assert_eq!(vis.speed, -1.5);
+        assert_eq!(vis.speed, 0.55);
         assert!(vis.touched);
         assert!((0.35..=1.0).contains(&vis.fade));
         let _ = generation;
@@ -807,21 +834,33 @@ mod tests {
     }
 
     #[test]
-    fn released_record_goes_silent_then_spins_up_and_goes_on_from_there() {
+    fn braked_record_goes_silent_then_spins_up_and_goes_on_from_there() {
         let mut deck = Deck::new(true);
         let mut at = 0;
         run(&mut deck, &mut at, 3.0, tone, |_| 0.0);
-        let mut once = true;
-        // Держим до истечения HOLD (0,17 с): к 0,16 с рука уже остановила пластинку.
-        let held = run(&mut deck, &mut at, 0.16, tone, |_| if std::mem::take(&mut once) { -0.075 } else { 0.0 });
-        assert!((0.06..0.13).contains(&deck.behind()), "увели назад на один щелчок: {}", deck.behind());
+        let place_before = deck.place();
+        for _ in 0..10 {
+            deck.turn(-STEP);
+        }
+        let mut held = Vec::new();
+        let mut out = Vec::new();
+        // Держим до истечения HOLD (0,24 с): к 0,22 с пластинка почти замерла без отката назад.
+        for _ in 0..44 {
+            if !deck.play(&mut out) {
+                deck.push(&tone(at, 1152));
+                at += 1152;
+                assert!(deck.play(&mut out));
+            }
+            held.extend_from_slice(&out);
+        }
+        assert!(deck.place() >= place_before, "при торможении назад не откатывается");
         let still = &held[held.len() - 1200..];
-        assert!(still.iter().all(|f| f.0.abs() < 0.01), "рука держит — тишина");
+        assert!(still.iter().all(|f| f.0.abs() < 0.01), "остановленная пластинка — тишина");
         assert!(deck.touched());
         while deck.touched() {
             run(&mut deck, &mut at, 0.005, tone, |_| 0.0);
         }
-        // Пока пластинка стояла, поток ждал. Дальше снова отсчёт в отсчёт с того же места.
+        // Пока пластинка тормозила, поток ждал. Дальше снова отсчёт в отсчёт с того же места.
         let place = at - (deck.behind() * RATE).round() as usize;
         let heard = run(&mut deck, &mut at, 2.0, tone, |_| 0.0);
         assert_eq!(heard, tone(place, heard.len()));
@@ -832,15 +871,27 @@ mod tests {
         let mut deck = Deck::new(true);
         let mut at = 0;
         run(&mut deck, &mut at, 3.0, tone, |_| 0.0);
+        let mut prev_head = deck.head;
         let mut next = 0.0;
-        // Туда и обратно, как диджей: четыре щелчка назад, четыре вперёд.
-        let heard = run(&mut deck, &mut at, 2.0, tone, |t| {
-            if t < next { return 0.0; }
-            next += 0.03;
-            if (t / 0.12) as u32 % 2 == 0 { -0.075 } else { 0.075 }
-        });
+        // Чередование мягких замедлений и ускорений.
+        let (mut heard, mut out) = (Vec::new(), Vec::new());
+        while (heard.len() as f64) < 2.0 * RATE {
+            let t = heard.len() as f64 / RATE;
+            if t >= next {
+                next += 0.03;
+                deck.turn(if (t / 0.12) as u32 % 2 == 0 { -STEP } else { STEP });
+            }
+            if deck.play(&mut out) {
+                assert!(deck.speed() >= 0.0);
+                assert!(deck.head >= prev_head);
+                prev_head = deck.head;
+                heard.extend_from_slice(&out);
+            } else {
+                deck.push(&tone(at, 1152));
+                at += 1152;
+            }
+        }
         let jump = heard.windows(2).map(|w| (w[1].0 - w[0].0).abs()).fold(0.0, f32::max);
-        // 220 Гц при предельной скорости меняется за отсчёт не больше чем на 0,12.
         assert!(jump < 0.16, "{jump}");
         assert!(heard.iter().all(|f| f.0.is_finite() && f.0.abs() <= 0.7));
     }
@@ -850,10 +901,10 @@ mod tests {
         let mut deck = Deck::new(true);
         let mut at = 0;
         run(&mut deck, &mut at, 0.5, ramp, |_| 0.0);
-        let heard = run(&mut deck, &mut at, 1.0, ramp, |_| -0.075);
-        assert!(deck.head >= 0.0 && heard.iter().all(|f| f.0.is_finite()));
-        run(&mut deck, &mut at, 1.5, ramp, |_| 0.0);
-        assert!(!deck.touched(), "у края пластинка тоже раскручивается");
+        let heard = run(&mut deck, &mut at, 1.0, ramp, |_| -STEP);
+        assert!(deck.head >= 0.0 && deck.speed() >= 0.0 && heard.iter().all(|f| f.0.is_finite()));
+        run(&mut deck, &mut at, 2.0, ramp, |_| 0.0);
+        assert!(!deck.touched(), "пластинка плавно возвращается к 1.0x");
     }
 
     #[test]
@@ -870,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn rapid_clockwise_nudge_accumulates_target_smoothly() {
+    fn rapid_jog_accumulates_speed_smoothly_and_reverses_direction_cleanly() {
         let mut deck = Deck::new(true);
         let mut at = 0;
         run(&mut deck, &mut at, 0.5, tone, |_| 0.0);
@@ -880,14 +931,22 @@ mod tests {
         }
         deck.set_active(true);
         deck.turn(STEP);
-        let first_target = deck.target;
+        assert!((deck.goal_speed - 1.12).abs() < 1e-9, "{}", deck.goal_speed);
         deck.turn(STEP);
-        let second_target = deck.target;
+        assert!((deck.goal_speed - 1.24).abs() < 1e-9, "{}", deck.goal_speed);
         deck.turn(STEP);
-        let third_target = deck.target;
-        assert!(second_target > first_target + 0.05 * RATE, "{first_target} -> {second_target}");
-        assert!(third_target > second_target + 0.05 * RATE, "{second_target} -> {third_target}");
-        assert!(third_target <= deck.head + 2.0 * RATE + 1e-6);
+        assert!((deck.goal_speed - 1.36).abs() < 1e-9, "{}", deck.goal_speed);
+        deck.turn(-STEP);
+        deck.turn(-STEP);
+        assert!((deck.goal_speed - 1.12).abs() < 1e-9, "{}", deck.goal_speed);
+        for _ in 0..20 {
+            deck.turn(-STEP);
+        }
+        assert_eq!(deck.goal_speed, 0.0);
+        for _ in 0..30 {
+            deck.turn(STEP);
+        }
+        assert_eq!(deck.goal_speed, MAX_SPEED);
     }
 
     #[test]

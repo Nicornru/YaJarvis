@@ -1191,9 +1191,12 @@ mod tests {
         panel.paint_record(steady(0.25), 0.0, [0.0, 0.78, 1.0], 1.0, 1.0, now + Duration::from_secs(1));
         assert_eq!((top, brightest(&fb5)), (0, 6), "четверть оборота — четверть кольца");
         assert!(glass(&panel, &fb4) != screen, "пластинка повернулась");
-        let rev = crate::vinyl::Visual { turn: 0.0, speed: -2.0, touched: true, fade: 1.0 };
-        panel.paint_record(rev, 0.3, [0.0, 0.78, 1.0], 1.0, 1.0, now + Duration::from_secs(1));
-        assert_ne!(fs::read(&fb5).unwrap(), fwd_ring, "реверс-скретч меняет цвет и хвост кольца");
+        let slow = crate::vinyl::Visual { turn: 0.0, speed: 0.45, touched: true, fade: 1.0 };
+        panel.paint_record(slow, 0.3, [0.0, 0.78, 1.0], 1.0, 1.0, now + Duration::from_secs(1));
+        assert_ne!(fs::read(&fb5).unwrap(), fwd_ring, "замедление меняет цвет и хвост кольца");
+        let fast = crate::vinyl::Visual { turn: 0.0, speed: 1.8, touched: true, fade: 1.0 };
+        panel.paint_record(fast, 0.3, [0.0, 0.78, 1.0], 1.0, 1.0, now + Duration::from_secs(1));
+        assert_ne!(fs::read(&fb5).unwrap(), fwd_ring, "ускорение меняет цвет и хвост кольца");
         let now = now + Duration::from_secs(1);
         panel.begin_exit(now);
         assert!(!panel.showing_record() && panel.exiting());

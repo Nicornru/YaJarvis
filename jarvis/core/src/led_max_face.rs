@@ -784,13 +784,13 @@ impl MaxFace {
         let max_v = f64::from(max_level) * eff_opacity;
         let (cx, cy, radius) = (W as f64 / 2.0, H as f64 / 2.0, 7.6);
         let delta = visual.speed - 1.0;
-        let spin_trail = if visual.touched && delta.abs() > 0.2 {
-            (delta.abs() / 3.5).clamp(0.0, 1.0)
+        let spin_trail = if visual.touched && delta.abs() > 0.08 {
+            (delta.abs() / 1.2).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let trail_len = 0.09 + 0.26 * spin_trail;
-        let held = visual.touched && visual.speed.abs() < 0.15;
+        let held = visual.touched && visual.speed < 0.12;
         let label_pulse = if held {
             0.88 + 0.12 * energy
         } else {
@@ -811,7 +811,7 @@ impl MaxFace {
                     let off = cw_off.min(ccw_off);
                     let opp = (along - 0.5).abs();
                     let trail = if spin_trail > 0.0 {
-                        let wake = if visual.speed >= 0.0 { ccw_off } else { cw_off };
+                        let wake = if delta >= 0.0 { ccw_off } else { cw_off };
                         (1.0 - wake / trail_len).max(0.0).powi(2) * (0.45 + 0.55 * spin_trail)
                     } else {
                         0.0
@@ -856,25 +856,26 @@ impl MaxFace {
         };
         let cyan = [0.0, 0.78, 1.0];
         let base = if color.iter().copied().fold(0.0, f64::max) > 0.08 { color } else { cyan };
-        let fast_fwd = if visual.speed > 1.18 {
-            ((visual.speed - 1.18) / 2.2).clamp(0.0, 1.0)
+        let fast_fwd = if visual.speed > 1.06 {
+            ((visual.speed - 1.06) / 1.2).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let reverse = if visual.speed < -0.1 {
-            ((-visual.speed - 0.1) / 1.5).clamp(0.0, 1.0)
+        let slow_down = if visual.speed < 0.94 {
+            ((0.94 - visual.speed) / 0.85).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let hold = if visual.touched && visual.speed.abs() <= 0.2 {
+        let hold = if visual.touched && visual.speed <= 0.10 {
             1.0
         } else {
             0.0
         };
-        let tint = if reverse > 0.0 {
-            mix_c(base, [1.0, 0.30, 0.52], 0.35 + 0.65 * reverse)
-        } else if hold > 0.0 {
-            mix_c(base, [1.0, 0.68, 0.14], 0.85)
+        let tint = if hold > 0.0 {
+            mix_c(base, [1.0, 0.62, 0.12], 0.88)
+        } else if slow_down > 0.0 {
+            let brake_c = mix_c([1.0, 0.62, 0.16], [1.0, 0.30, 0.48], slow_down);
+            mix_c(base, brake_c, 0.35 + 0.65 * slow_down)
         } else if fast_fwd > 0.0 {
             mix_c(base, [0.45, 0.96, 1.0], 0.35 + 0.55 * fast_fwd)
         } else {
@@ -882,9 +883,9 @@ impl MaxFace {
         };
         let mark = visual.turn.rem_euclid(1.0) * RING as f64;
         let trail_span = if fast_fwd > 0.0 {
-            2.6 + (visual.speed - 1.0).clamp(0.0, 4.0) * 1.15
-        } else if reverse > 0.0 {
-            2.6 + (-visual.speed).clamp(0.0, 4.0) * 1.15
+            2.6 + (visual.speed - 1.0).clamp(0.0, 2.0) * 2.0
+        } else if slow_down > 0.0 {
+            2.6 + slow_down * 3.2
         } else {
             2.5
         };
@@ -897,8 +898,8 @@ impl MaxFace {
             let head_glow = (1.0 - away / 2.4).max(0.0);
             let wake_glow = if fast_fwd > 0.0 {
                 (1.0 - ccw / trail_span).max(0.0).powi(2) * (0.45 + 0.55 * fast_fwd)
-            } else if reverse > 0.0 {
-                (1.0 - cw / trail_span).max(0.0).powi(2) * (0.45 + 0.55 * reverse)
+            } else if slow_down > 0.0 {
+                (1.0 - cw / trail_span).max(0.0).powi(2) * (0.45 + 0.55 * slow_down)
             } else if hold > 0.0 {
                 (1.0 - away / 3.5).max(0.0).powi(2) * 0.72
             } else {
