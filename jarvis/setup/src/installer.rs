@@ -70,7 +70,7 @@ const ANDROID_REQUIRED: &[&str] = &[
     "vqe-bridge",
     "max-rev5.sh",
 ];
-const ANDROID_OPTIONAL: &[&str] = &["spotcmd"];
+const ANDROID_OPTIONAL: &[&str] = &["spotcmd", "alice_mute.so", "vqe_tap.so", "jarvisd.sh"];
 const PANEL_PORTS: &[u16] = &[8080, 8088, 8081, 8090];
 const STOP_OLD_JARVIS_SH: &str = r#"if [ -x "$d/jarvisd.sh" ]; then
     pids=""
@@ -2419,6 +2419,9 @@ if [ -f "$s/jarvisd.sh" ]; then
     if [ -f /data/dropbear/start.sh ] && ! grep -q "jarvisd.sh boot" /data/dropbear/start.sh; then
         echo "/system/bin/sh $data/jarvisd.sh boot > /dev/null 2>&1 &" >> /data/dropbear/start.sh
     fi
+fi
+if [ -x "$data/jarvisd.sh" ]; then
+    /system/bin/sh "$data/jarvisd.sh" stop >/dev/null 2>&1 || true
 fi"#
     } else {
         ""
@@ -3815,6 +3818,10 @@ mod mic_and_script_tests {
         assert!(rev5.contains("/data/local/tmp/yj-rev5"));
         assert!(rev5.contains("max-rev5.sh\" --check"));
         assert!(!rev5.contains("max-mic.sh"));
+
+        let station1 = android_install_script("/data/local/tmp/s", "station1-root", false, true, false, false);
+        assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" stop"));
+        assert!(!with_mic.contains("jarvisd.sh\" stop"));
     }
 
     #[test]
@@ -3837,6 +3844,28 @@ mod mic_and_script_tests {
         let scratch = Scratch::new().unwrap();
         let sums = unpack_android(buf, &scratch.0).unwrap();
         assert_eq!(sums.len(), ANDROID_REQUIRED.len() + 1);
+    }
+
+    #[test]
+    fn android_station1_payload_unpacks_optional_files() {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ANDROID_REQUIRED.iter().copied().chain(ANDROID_OPTIONAL.iter().copied()) {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(name.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let scratch = Scratch::new().unwrap();
+        let sums = unpack_android(buf, &scratch.0).unwrap();
+        for name in ["alice_mute.so", "vqe_tap.so", "jarvisd.sh"] {
+            assert!(sums.contains_key(name), "{name}");
+            assert!(scratch.0.join(name).is_file(), "{name}");
+        }
+        assert_eq!(sums.len(), ANDROID_REQUIRED.len() + ANDROID_OPTIONAL.len());
     }
 
     #[test]

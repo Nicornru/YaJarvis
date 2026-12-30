@@ -546,11 +546,30 @@ mic_state() {
     echo "$state"
 }
 
+# DNS-заглушка: установщик запускает её при установке, мы — при каждой загрузке.
+# Без неё musl-ядро не резолвит имена (облачные модели и плагины лежат).
+dns_stub_on() {
+    [ "$ANDROID" = 1 ] || return 0
+    pidof dns-stub >/dev/null 2>&1 && return 0
+    for stub in "${D%/*}/dns-stub" "$D/dns-stub"; do
+        [ -x "$stub" ] || continue
+        dns1=$(getprop net.dns1 2>/dev/null || true)
+        case "$dns1" in ''|*[!0-9.]*) dns1="" ;; *.*.*.*) ;; *) dns1="" ;; esac
+        [ -n "$dns1" ] || dns1=$(ip route show default 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="via") {print $(i+1); exit}}' || true)
+        case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; esac
+        if [ "$dns1" = "1.1.1.1" ]; then dns2="8.8.8.8"; else dns2="1.1.1.1"; fi
+        setsid "$stub" "$dns1" "$dns2" </dev/null >>"${stub%/*}/dns-stub.log" 2>&1 &
+        return 0
+    done
+    return 0
+}
+
 case "$1" in
 boot)
     [ -f "$D/disabled" ] && exit 0
     mkdir -p "$RUN"
     [ "$ANDROID" = 1 ] && android_quiet_begin
+    dns_stub_on
     # Linux: автозапуск Джарвиса оказался позже Алисы — выключаем её сейчас, иначе флаг не действует.
     if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
         echo "$(date) no-alice: Алиса запустилась раньше Джарвиса — перезапускаю её без профиля" >>"$LOG"
