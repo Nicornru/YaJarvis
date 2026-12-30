@@ -29,6 +29,7 @@ static void (*p_setrate)(AAudioStreamBuilder *, int32_t);
 static void (*p_setusage)(AAudioStreamBuilder *, int32_t);
 static void (*p_setcontent)(AAudioStreamBuilder *, int32_t);
 static void (*p_setperf)(AAudioStreamBuilder *, int32_t);
+static void (*p_setcap)(AAudioStreamBuilder *, int32_t);
 static aaudio_result_t (*p_open)(AAudioStreamBuilder *, AAudioStream **);
 static aaudio_result_t (*p_start)(AAudioStream *);
 static aaudio_result_t (*p_write)(AAudioStream *, const void *, int32_t, int64_t);
@@ -59,6 +60,7 @@ static int load_aaudio(void **out_lib) {
     *(void **)&p_setusage = dlsym(h, "AAudioStreamBuilder_setUsage");
     *(void **)&p_setcontent = dlsym(h, "AAudioStreamBuilder_setContentType");
     *(void **)&p_setperf = dlsym(h, "AAudioStreamBuilder_setPerformanceMode");
+    *(void **)&p_setcap = dlsym(h, "AAudioStreamBuilder_setBufferCapacityInFrames");
     *(void **)&p_open = dlsym(h, "AAudioStreamBuilder_openStream");
     *(void **)&p_start = dlsym(h, "AAudioStream_requestStart");
     *(void **)&p_write = dlsym(h, "AAudioStream_write");
@@ -98,6 +100,11 @@ static AAudioStream *open_stream(int rate, int channels, int usage, int content,
     if (usage >= 0 && p_setusage) p_setusage(b, usage);
     if (content >= 0 && p_setcontent) p_setcontent(b, content);
     if (perf >= 0 && p_setperf) p_setperf(b, perf);
+    if (buffer_bursts > 2 && p_setcap) {
+        int32_t cap_frames = buffer_bursts * 1024;
+        if (rate > 48000) cap_frames *= 2;
+        p_setcap(b, cap_frames);
+    }
 
     AAudioStream *stream = NULL;
     r = p_open(b, &stream);

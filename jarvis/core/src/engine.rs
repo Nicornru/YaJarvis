@@ -2046,20 +2046,20 @@ impl Engine {
 
     /// Слушать микрофон в своём потоке: слово, звук в разговор, перебивание.
     pub fn run(self: &Arc<Self>, mut det: Detector) {
+        let w = Arc::downgrade(self);
+        if let Some(c) = crate::cmdspot::CmdSpotter::new(
+            &self.data,
+            Arc::new(move |p: String, conf: Option<f32>, ear| {
+                if let Some(e) = w.upgrade() {
+                    e.on_command(&p, conf, ear);
+                }
+            }),
+        ) {
+            let _ = self.cmds.set(c);
+        }
         if crate::hardware::is_android_iosdk() {
-            log::info!("активация: на Android (io.sdk) штатные модели команд и фраз не запускаются");
+            log::info!("активация: на Android (io.sdk) используется встроенный распознаватель команд; штатные модели активации не запускаются");
         } else {
-            let w = Arc::downgrade(self);
-            if let Some(c) = crate::cmdspot::CmdSpotter::new(
-                &self.data,
-                Arc::new(move |p: String, conf: Option<f32>, ear| {
-                    if let Some(e) = w.upgrade() {
-                        e.on_command(&p, conf, ear);
-                    }
-                }),
-            ) {
-                let _ = self.cmds.set(c);
-            }
             let alice_models = crate::cmdspot::activation_model_dirs_for("alisa");
             if !alice_models.is_empty() {
                 let w = Arc::downgrade(self);

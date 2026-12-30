@@ -189,6 +189,60 @@ fn main() {
         println!("{}", serde_json::to_string(&info).unwrap());
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("test-cmdspot") {
+        use std::io::Read;
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let mut model_dir = std::path::PathBuf::from(cmdspot::ANDROID_COMMAND_MODEL);
+        let mut stop_thr = Some(0.30f32);
+        let mut pause_thr = Some(0.45f32);
+        for a in &args {
+            match a.as_str() {
+                "--music" => {
+                    stop_thr = Some(0.55);
+                    pause_thr = Some(0.55);
+                }
+                "--factory" => {
+                    stop_thr = None;
+                    pause_thr = None;
+                }
+                other if !other.starts_with('-') => model_dir = std::path::PathBuf::from(other),
+                _ => {}
+            }
+        }
+        let mut sp = match jarvis_dsp::nnet3::CommandSpotter::load(&model_dir) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("test-cmdspot: {e}");
+                std::process::exit(1);
+            }
+        };
+        sp.set_stop_thresholds(stop_thr, pause_thr);
+        let mut raw = Vec::new();
+        if let Err(e) = std::io::stdin().read_to_end(&mut raw) {
+            eprintln!("test-cmdspot stdin: {e}");
+            std::process::exit(1);
+        }
+        let pcm: Vec<i16> = if raw.len() >= 320 {
+            raw.chunks_exact(2)
+                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .collect()
+        } else {
+            vec![0i16; 160 * 100]
+        };
+        let frames = pcm.len() / 160;
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        for chunk in pcm.chunks(160) {
+            for (phrase, conf) in sp.feed(chunk) {
+                hits += 1;
+                println!("HIT {phrase}\t{conf:.4}");
+            }
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let per = if frames > 0 { ms / frames as f64 } else { 0.0 };
+        println!("SUMMARY frames={frames} hits={hits} elapsed_ms={ms:.1} ms_per_frame={per:.3}");
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("patch-launch") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         let result = if args.len() == 4 {

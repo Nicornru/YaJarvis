@@ -6,6 +6,7 @@ pub mod audio;
 pub mod echo;
 mod echo_coherence;
 pub mod kws;
+pub mod nnet3;
 pub mod oww;
 pub mod render;
 

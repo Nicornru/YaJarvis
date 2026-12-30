@@ -363,6 +363,14 @@ impl Output {
     }
 
     pub(crate) fn open_sink(sink: &MusicSink, bt_pcm: Option<&str>) -> Result<(Pipe, Self), String> {
+        Self::open_sink_mode(sink, bt_pcm, false)
+    }
+
+    pub(crate) fn open_sink_mode(
+        sink: &MusicSink,
+        bt_pcm: Option<&str>,
+        low_latency: bool,
+    ) -> Result<(Pipe, Self), String> {
         if let Some(pcm) = bt_pcm.filter(|pcm| mix::mixes(pcm)) {
             let (pipe, input) = mix::open(pcm, CHANNELS, 64 * 1024).map_err(|e| format!("Bluetooth: {e}"))?;
             #[cfg(unix)]
@@ -375,7 +383,7 @@ impl Output {
             MusicSink::AndroidStereo(_) if bt_pcm.is_none() => "aaudio-sink",
             _ => "aplay",
         };
-        let mut child = output_for_sink(sink, bt_pcm)
+        let mut child = output_for_sink(sink, bt_pcm, low_latency)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -474,10 +482,10 @@ pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
 pub(crate) fn output_command_for(sink: &MusicSink) -> tokio::process::Command {
     let bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
     if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
-    output_for_sink(sink, bt_pcm.as_deref())
+    output_for_sink(sink, bt_pcm.as_deref(), false)
 }
 
-fn output_for_sink(sink: &MusicSink, bt_pcm: Option<&str>) -> tokio::process::Command {
+fn output_for_sink(sink: &MusicSink, bt_pcm: Option<&str>, low_latency: bool) -> tokio::process::Command {
     if let Some(dev) = bt_pcm {
         let aplay = if Path::new("/usr/bin/aplay").exists() {
             "/usr/bin/aplay"
@@ -492,10 +500,11 @@ fn output_for_sink(sink: &MusicSink, bt_pcm: Option<&str>) -> tokio::process::Co
     }
     match sink {
         MusicSink::AndroidStereo(bin) => {
+            let bursts = if low_latency { "2" } else { "6" };
             let mut command = tokio::process::Command::new(bin);
             command
                 .env_remove("LD_LIBRARY_PATH")
-                .args(["--rate", "48000", "--channels", "2", "--chunk", "512", "--buffer-bursts", "2"]);
+                .args(["--rate", "48000", "--channels", "2", "--chunk", "512", "--buffer-bursts", bursts]);
             command
         }
         MusicSink::Mini1(helper) => {
@@ -920,6 +929,7 @@ async fn stream_mp3(
     let mut device = None;
     let mut player_guard: Option<Output> = None;
     let mut stdin: Option<Pipe> = None;
+    let mut stream_low_latency = false;
     let mut gain = f32::from_bits(gain_atomic.load(Ordering::Relaxed)).clamp(0.0, 1.0);
     let mut next_write = Instant::now();
     let mut decoded_secs = if range_start > 0 && known_dur > 0.0 && content_len > 0 {
@@ -1154,11 +1164,23 @@ async fn stream_mp3(
                 drop(player_guard.take());
                 device = route;
             }
+            let want_low_latency = matches!(sink, MusicSink::AndroidStereo(_))
+                && device.is_none()
+                && crate::vinyl::active();
+            if stdin.is_some()
+                && matches!(sink, MusicSink::AndroidStereo(_))
+                && device.is_none()
+                && want_low_latency != stream_low_latency
+            {
+                stdin = None;
+                drop(player_guard.take());
+            }
             let mono = sink.is_mono() && device.is_none();
             if stdin.is_none() {
-                let (pipe, output) = Output::open_sink(sink, device.as_deref())?;
+                let (pipe, output) = Output::open_sink_mode(sink, device.as_deref(), want_low_latency)?;
                 stdin = Some(pipe);
                 player_guard = Some(output);
+                stream_low_latency = want_low_latency;
                 next_write = Instant::now();
             }
             let Some(ref mut writer) = stdin else { break 'track };
@@ -1518,5 +1540,16 @@ rmdir busy
         assert!(!android_sink.is_mono());
         assert_eq!(resolve_music_sink(&data, false), MusicSink::Mini1(mini1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_stereo_uses_larger_buffer_for_music_and_low_latency_for_vinyl() {
+        let sink = MusicSink::AndroidStereo(PathBuf::from("/data/local/jarvis/aaudio-sink"));
+        let normal = output_for_sink(&sink, None, false);
+        let normal_args: Vec<_> = normal.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(normal_args.windows(2).any(|w| w == ["--buffer-bursts", "6"]), "{normal_args:?}");
+        let low = output_for_sink(&sink, None, true);
+        let low_args: Vec<_> = low.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(low_args.windows(2).any(|w| w == ["--buffer-bursts", "2"]), "{low_args:?}");
     }
 }

@@ -9,7 +9,7 @@ use std::{
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{SyncSender, TrySendError, sync_channel},
     },
     time::{Duration, Instant},
@@ -22,6 +22,44 @@ pub type OnHit = Arc<dyn Fn(String, Option<f32>, Ear) + Send + Sync>;
 /// Модель сообщает о слове сразу, как уверенность дошла до порога, и начинает счёт заново. Поэтому
 /// число в ответе всегда чуть выше порога и не показывает, насколько ясно слово прозвучало: поднять
 /// планку потом нельзя, её выбирают при запуске (#409).
+pub const ANDROID_COMMAND_MODEL: &str =
+    "/data/data/com.yandex.io.sdk/files/system/spotter_models/command";
+
+pub(crate) fn android_command_model_ready(dir: &Path) -> bool {
+    dir.join("acoustic_model.nnet").is_file()
+        && dir.join("flags.txt").is_file()
+        && dir.join("words.txt").is_file()
+}
+
+fn ear_to_code(ear: Ear) -> u8 {
+    match ear {
+        Ear::Keen => 0,
+        Ear::Music => 1,
+        Ear::Factory => 2,
+    }
+}
+
+fn code_to_ear(code: u8) -> (Ear, Option<f32>, Option<f32>) {
+    match code {
+        0 => (Ear::Keen, Some(0.30), Some(0.45)),
+        1 => (Ear::Music, Some(0.55), Some(0.55)),
+        _ => (Ear::Factory, None, None),
+    }
+}
+
+fn words_from_dir(dir: &Path) -> Option<std::collections::BTreeSet<String>> {
+    let text = std::fs::read_to_string(dir.join("words.txt")).ok()?;
+    let words: std::collections::BTreeSet<_> = text
+        .lines()
+        .filter_map(|line| {
+            let (word, index) = line.trim().rsplit_once(char::is_whitespace)?;
+            index.parse::<u32>().ok()?;
+            (word != "SIL").then(|| crate::fastcmd::norm_text(word))
+        })
+        .collect();
+    (!words.is_empty()).then_some(words)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ear {
     /// Джарвис говорит или звенит таймер: остановить важнее, чем ослышаться.
@@ -416,6 +454,7 @@ mod tests {
             path, models: Arc::default(), label: "команды", words: None,
             on_hit: Arc::new(move |started, _, ear| { let _ = tx.lock().unwrap().send((started, ear)); }),
             st: Arc::default(), active: Arc::default(), ch3: false, tune_stop: true,
+            native_model: None, native_ear: Arc::new(AtomicU8::new(0)),
         };
         let started = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         spot.feed(&[0; 320], Ear::Music);
@@ -467,6 +506,9 @@ pub struct CmdSpotter {
     ch3: bool,
     /// Подстраивать пороги «стоп»/«пауза» только для встроенного распознавателя команд.
     tune_stop: bool,
+    /// Нативный потоковый Nnet3-распознаватель в процессе (Android `io.sdk`, без `spotcmd`).
+    native_model: Option<PathBuf>,
+    native_ear: Arc<AtomicU8>,
 }
 
 /// Новый spotcmd понимает JARVIS_SPOT_CH3; старый (с прежней установки) — только моно.
@@ -612,6 +654,28 @@ impl Drop for CmdSpotter {
 impl CmdSpotter {
     /// None — программы spotcmd рядом нет (не та колонка или старая установка).
     pub fn new(data: &Path, on_hit: OnHit) -> Option<CmdSpotter> {
+        if crate::hardware::is_android_iosdk() {
+            let model_dir = PathBuf::from(ANDROID_COMMAND_MODEL);
+            if !android_command_model_ready(&model_dir) {
+                log::info!("команды: штатная модель {} не найдена", model_dir.display());
+                return None;
+            }
+            let words = words_from_dir(&model_dir);
+            log::info!("команды: встроенный Nnet3-распознаватель ({})", model_dir.display());
+            return Some(CmdSpotter {
+                path: PathBuf::new(),
+                models: Arc::default(),
+                label: "команды",
+                words,
+                on_hit,
+                st: Arc::default(),
+                active: Arc::new(AtomicBool::new(false)),
+                ch3: false,
+                tune_stop: true,
+                native_model: Some(model_dir),
+                native_ear: Arc::new(AtomicU8::new(ear_to_code(Ear::Keen))),
+            });
+        }
         let path = data.join("spotcmd");
         #[cfg(target_os = "linux")]
         if let Err(reason) = prepare_spotcmd(&path) {
@@ -628,6 +692,8 @@ impl CmdSpotter {
             active: Arc::new(AtomicBool::new(false)),
             ch3: false,
             tune_stop: true,
+            native_model: None,
+            native_ear: Arc::new(AtomicU8::new(0)),
         })
     }
 
@@ -659,6 +725,8 @@ impl CmdSpotter {
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
             tune_stop: false,
+            native_model: None,
+            native_ear: Arc::new(AtomicU8::new(0)),
         })
     }
 
@@ -703,6 +771,10 @@ impl CmdSpotter {
         }
         st.ear = ear;
         st.stricter_since = None;
+        if self.native_model.is_some() {
+            self.native_ear.store(ear_to_code(ear), Ordering::Relaxed);
+            return;
+        }
         // Прежняя программа дослушает то, что уже получила, и выйдет: вход закрыт.
         st.child = None;
         st.feed = None;
@@ -741,6 +813,10 @@ impl CmdSpotter {
     }
 
     fn start(&self, st: &mut St) {
+        if let Some(model_dir) = self.native_model.clone() {
+            self.start_native(st, model_dir);
+            return;
+        }
         let label = self.label;
         let mut cmd = Command::new(&self.path);
         if let Some(model) = self.models.get(st.model_idx) {
@@ -883,8 +959,68 @@ impl CmdSpotter {
             }
         });
     }
-}
 
+    fn start_native(&self, st: &mut St, model_dir: PathBuf) {
+        let label = self.label;
+        let (tx, rx) = sync_channel::<Vec<i16>>(64);
+        let generation = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(1)
+            .max(1);
+        st.child = Some(generation);
+        st.feed = Some(tx);
+        st.ch3 = false;
+        self.native_ear.store(ear_to_code(st.ear), Ordering::Relaxed);
+        self.active.store(true, Ordering::Release);
+
+        let on_hit = self.on_hit.clone();
+        let shared = self.st.clone();
+        let active = self.active.clone();
+        let native_ear = self.native_ear.clone();
+        let spawn = std::thread::Builder::new()
+            .name("cmdspot-nnet3".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let mut spotter = match jarvis_dsp::nnet3::CommandSpotter::load(&model_dir) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        log::warn!("{label}: не удалось загрузить Nnet3-модель {}: {err}", model_dir.display());
+                        let mut st = shared.lock().unwrap();
+                        if st.child == Some(generation) {
+                            st.child = None;
+                            st.feed = None;
+                            st.exhausted = true;
+                            active.store(false, Ordering::Release);
+                        }
+                        return;
+                    }
+                };
+                log::info!("{label}: Nnet3-распознаватель запущен");
+                for pcm in rx {
+                    let (ear, stop_thr, pause_thr) = code_to_ear(native_ear.load(Ordering::Relaxed));
+                    spotter.set_stop_thresholds(stop_thr, pause_thr);
+                    for (phrase, conf) in spotter.feed(&pcm) {
+                        on_hit(phrase, Some(conf), ear);
+                    }
+                }
+                let mut st = shared.lock().unwrap();
+                if st.child == Some(generation) {
+                    st.child = None;
+                    st.feed = None;
+                    active.store(false, Ordering::Release);
+                }
+                log::info!("{label}: Nnet3-распознаватель остановлен");
+            });
+        if let Err(e) = spawn {
+            log::warn!("{label}: не удалось запустить поток Nnet3: {e}");
+            st.child = None;
+            st.feed = None;
+            st.broken = Some(Instant::now());
+            self.active.store(false, Ordering::Release);
+        }
+    }
+}
 
 // Use the same updated model or firmware fallback as station/spotcmd.c.
 fn model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a Path> {

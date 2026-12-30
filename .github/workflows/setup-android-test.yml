@@ -1,0 +1,48 @@
+name: Build macOS JarvisSetup (android-test)
+on:
+  push:
+    branches: ['android-test']
+    paths:
+      - 'jarvis/setup/**'
+      - 'jarvis/station-runtime/**'
+      - 'installer/ui/**'
+      - '.github/workflows/setup-android-test.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  setup-macos:
+    strategy:
+      matrix:
+        include:
+          - runner: macos-15-intel
+            asset: darwin-amd64
+            bin: jarvis-setup
+          - runner: macos-15
+            asset: darwin-arm64
+            bin: jarvis-setup
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build:installer
+      - run: rustup update stable
+      - shell: bash
+        run: |
+          export JARVIS_VERSION="0.11.9-max.27" JARVIS_REPO="$GITHUB_REPOSITORY"
+          cd jarvis
+          cargo build --locked --release -p jarvis-setup
+          mkdir -p ../build/setup
+          cp "target/release/${{ matrix.bin }}" "../build/setup/JarvisSetup-${{ matrix.asset }}"
+          chmod 755 "../build/setup/JarvisSetup-${{ matrix.asset }}"
+          codesign --force --sign - "../build/setup/JarvisSetup-${{ matrix.asset }}"
+          codesign --verify --strict --verbose=2 "../build/setup/JarvisSetup-${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup-${{ matrix.asset }}
+          path: build/setup/
+          if-no-files-found: error
