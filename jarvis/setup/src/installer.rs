@@ -2436,6 +2436,7 @@ fi"#
 d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
 mkdir -p "$data" /tmp/jarvisd
 chmod 755 /tmp/jarvisd
+if [ -x /system/bin/busybox-smp ]; then pidof() {{ /system/bin/busybox-smp pidof "$@"; }}; fi
 if [ -f "$d/jarvisd" ]; then
     cp -f "$d/jarvisd" "$d/jarvisd.prev"
 fi
@@ -3821,6 +3822,7 @@ mod mic_and_script_tests {
 
         let station1 = android_install_script("/data/local/tmp/s", "station1-root", false, true, false, false);
         assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" stop"));
+        assert!(station1.contains("busybox-smp pidof"));
         assert!(!with_mic.contains("jarvisd.sh\" stop"));
     }
 
