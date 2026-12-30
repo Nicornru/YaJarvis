@@ -20,6 +20,11 @@ const KEY_MUTE: u16 = 113;
 const KEY_VOLUME_DOWN: u16 = 114;
 const KEY_VOLUME_UP: u16 = 115;
 const KEY_PLAYPAUSE: u16 = 164;
+const KEY_NEXTSONG: u16 = 163;
+const KEY_PREVIOUSSONG: u16 = 165;
+const KEY_STOPCD: u16 = 166;
+const KEY_PAUSE: u16 = 201;
+const KEY_PLAY: u16 = 207;
 const KEY_MICMUTE: u16 = 248;
 const KEY_ACTION: u16 = 582;
 /// Кнопка «подсветка» Станции 3 (Orion): канал 9 сенсорной панели.
@@ -668,6 +673,19 @@ fn is_bluetooth_bus(bustype: u16) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn bt_remote_action(code: u16, val: i32) -> Option<ButtonAction> {
+    if val != 1 {
+        return None;
+    }
+    match code {
+        KEY_NEXTSONG => Some(ButtonAction::NextTrack),
+        KEY_PREVIOUSSONG => Some(ButtonAction::PrevTrack),
+        KEY_PLAYPAUSE | KEY_PLAY | KEY_PAUSE | KEY_STOPCD => Some(ButtonAction::PlayPause),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn is_max_rotary_volume(name: &str) -> bool {
     name.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()) == "rotary-volume"
 }
@@ -885,6 +903,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
     let mut fds: Vec<OwnedFd> = Vec::new();
     let mut latches = Vec::new();
     let mut rotary = Vec::new();
+    let mut bt_remote = Vec::new();
     let mut media=Vec::new();
     let req = eviocgbit_key(96);
     for d in devs {
@@ -894,35 +913,48 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             continue;
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        if input_bustype(fd).is_some_and(is_bluetooth_bus) {
-            continue;
-        }
+        let is_bt = input_bustype(fd).is_some_and(is_bluetooth_bus);
         let mut bits = [0u8; 96];
         let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
-        let is_rotary = rc >= 0
+        let is_rotary = !is_bt
+            && rc >= 0
             && input_name(fd).is_some_and(|n| is_max_rotary_volume(&n))
             && (has_bit(&bits, KEY_PAGEUP) || has_bit(&bits, KEY_PAGEDOWN));
-        let switch = if is_rotary { None } else { MicLatch::detect(fd, &d) };
+        let switch = if is_bt || is_rotary { None } else { MicLatch::detect(fd, &d) };
         if let Some(muted) = switch.and_then(|latch| latch.read(fd)) {
             // The initial zero on resettable boards is not a button press.
             if muted || !matches!(crate::hardware::station_model().id, "midi" | "mini1" | "mini2") {
                 on_action(ButtonAction::MicSwitch(muted));
             }
         }
-        if rc < 0 || switch.is_some() || is_rotary
-            || has_bit(&bits, KEY_VOLUME_DOWN)
-            || has_bit(&bits, KEY_VOLUME_UP)
-            || has_bit(&bits, KEY_MUTE)
-            || has_bit(&bits, KEY_MICMUTE)
-            || has_bit(&bits, KEY_PLAYPAUSE)
-            || has_bit(&bits, KEY_ACTION)
-            || has_bit(&bits, KEY_SCREENSAVER)
+        let bt_wanted = is_bt
+            && rc >= 0
+            && (has_bit(&bits, KEY_VOLUME_DOWN)
+                || has_bit(&bits, KEY_VOLUME_UP)
+                || has_bit(&bits, KEY_PLAYPAUSE)
+                || has_bit(&bits, KEY_PLAY)
+                || has_bit(&bits, KEY_PAUSE)
+                || has_bit(&bits, KEY_STOPCD)
+                || has_bit(&bits, KEY_NEXTSONG)
+                || has_bit(&bits, KEY_PREVIOUSSONG)
+                || has_bit(&bits, KEY_ACTION));
+        if bt_wanted
+            || (!is_bt
+                && (rc < 0 || switch.is_some() || is_rotary
+                    || has_bit(&bits, KEY_VOLUME_DOWN)
+                    || has_bit(&bits, KEY_VOLUME_UP)
+                    || has_bit(&bits, KEY_MUTE)
+                    || has_bit(&bits, KEY_MICMUTE)
+                    || has_bit(&bits, KEY_PLAYPAUSE)
+                    || has_bit(&bits, KEY_ACTION)
+                    || has_bit(&bits, KEY_SCREENSAVER)))
         {
-            // Only a dedicated media pad. Never take exclusive access to a mic switch.
-            if !is_rotary && rc>=0 && switch.is_none() && !has_bit(&bits,KEY_MUTE) && !has_bit(&bits,KEY_MICMUTE)
+            // Only a dedicated media pad. Never take exclusive access to a mic switch or BT TV remote.
+            if !is_bt && !is_rotary && rc>=0 && switch.is_none() && !has_bit(&bits,KEY_MUTE) && !has_bit(&bits,KEY_MICMUTE)
                 && (has_bit(&bits,KEY_ACTION)||has_bit(&bits,KEY_PLAYPAUSE)){
                 media.push(fd);
             }
+            bt_remote.push(is_bt);
             rotary.push(is_rotary);
             latches.push(switch);
             fds.push(owned);
@@ -1025,6 +1057,21 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                             let ev = &ev[size - 8..];
                             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
                             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
+                            if bt_remote[i] {
+                                if typ == 1 {
+                                    if let Some(act) = bt_remote_action(code, val) {
+                                        on_action(act);
+                                    } else if matches!(val, 0 | 1 | 2)
+                                        && matches!(code, KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_ACTION)
+                                    {
+                                        // KEY_MUTE (113) на ТВ-пульте не должен выключать микрофон Джарвиса.
+                                        for act in resolver.handle(code, val, Instant::now()) {
+                                            on_action(act);
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
                             if rotary[i] {
                                 if typ == 1 && val == 1 && matches!(code, KEY_PAGEUP | KEY_PAGEDOWN) {
                                     crate::speakervol::firmware_volume_changed();
@@ -1072,6 +1119,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                     MEDIA_GRABBED.store(!grabbed.is_empty(), std::sync::atomic::Ordering::Release);
                     media.retain(|fd|*fd!=pfds[i].fd);
                     pfds.remove(i);
+                    bt_remote.remove(i);
                     rotary.remove(i);
                     latches.remove(i);
                     fds.remove(i);
@@ -1588,4 +1636,16 @@ fn rotary_volume_alternating_steps_reset_password() {
         assert_eq!(r_slow.rotary_step(code, at(i as u64 * 250)), None);
     }
     assert_eq!(r_slow.rotary_step(KEY_PAGEDOWN, at(7 * 250 + 1600)), None);
+}
+
+#[test]
+fn bt_remote_maps_media_keys_and_ignores_sound_mute() {
+    assert_eq!(bt_remote_action(KEY_NEXTSONG, 1), Some(ButtonAction::NextTrack));
+    assert_eq!(bt_remote_action(KEY_PREVIOUSSONG, 1), Some(ButtonAction::PrevTrack));
+    for code in [KEY_PLAYPAUSE, KEY_PLAY, KEY_PAUSE, KEY_STOPCD] {
+        assert_eq!(bt_remote_action(code, 1), Some(ButtonAction::PlayPause));
+        assert_eq!(bt_remote_action(code, 0), None);
+    }
+    assert_eq!(bt_remote_action(KEY_MUTE, 1), None);
+    assert_eq!(bt_remote_action(KEY_MICMUTE, 1), None);
 }
