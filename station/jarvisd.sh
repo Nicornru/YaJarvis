@@ -24,7 +24,7 @@ if [ -x /system/bin/linker64 ] && [ -x /system/bin/busybox-smp ]; then
     umask 077
     mount() { /system/bin/busybox-smp mount "$@"; }
     umount() { /system/bin/busybox-smp umount "$@"; }
-    start-stop-daemon() { /system/bin/busybox-smp start-stop-daemon "$@"; }
+    start_stop_daemon() { /system/bin/busybox-smp start-stop-daemon "$@"; }
     awk() { /system/bin/busybox-smp awk "$@"; }
     cmp() { /system/bin/busybox-smp cmp "$@"; }
 fi
@@ -190,7 +190,7 @@ start_vqe() {
     running "$VQE_PID" && return 0
     rm -f "$VQE_PID" "$CTL_SOCK" "$RUN/mic.sock.seen"
     LD_LIBRARY_PATH="/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
+    start_stop_daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
         --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" --log "$LOG" "$@" \
         >>"$LOG" 2>&1
 }
@@ -252,7 +252,7 @@ stop_quasar() {
 }
 
 start_quasar() {
-    start-stop-daemon -S -b -x /system/vendor/quasar/run.sh
+    start_stop_daemon -S -b -x /system/vendor/quasar/run.sh
 }
 
 # Снять все подмены профиля запуска; quasar к этому моменту должен быть остановлен.
@@ -458,7 +458,7 @@ start() {
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
-    start-stop-daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
+    start_stop_daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
 }
 
 stop() {
@@ -564,7 +564,7 @@ boot)
     if [ "$ANDROID" = 1 ] && [ -f "$NO_ALICE_TRY" ]; then
         # -p обязателен: без pid-файла busybox start-stop-daemon считает занятым любой /bin/sh.
         rm -f "$RUN/quiet-watch.pid"
-        start-stop-daemon -S -b -m -p "$RUN/quiet-watch.pid" -x /bin/sh -- "$D/jarvisd.sh" watch-quiet
+        start_stop_daemon -S -b -m -p "$RUN/quiet-watch.pid" -x /bin/sh -- "$D/jarvisd.sh" watch-quiet
     fi
     ;;
 watch-quiet) android_quiet_watch ;;

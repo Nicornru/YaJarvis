@@ -2417,7 +2417,7 @@ if [ -f "$s/jarvisd.sh" ]; then
     chmod 755 "$data/jarvisd.sh"
     if [ ! -e "$data/jarvisd" ]; then ln -s "$d/jarvisd" "$data/jarvisd"; fi
     if [ -f /data/dropbear/start.sh ] && ! grep -q "jarvisd.sh boot" /data/dropbear/start.sh; then
-        echo "sh $data/jarvisd.sh boot > /dev/null 2>&1 &" >> /data/dropbear/start.sh
+        echo "/system/bin/sh $data/jarvisd.sh boot > /dev/null 2>&1 &" >> /data/dropbear/start.sh
     fi
 fi"#
     } else {
