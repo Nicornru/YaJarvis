@@ -784,8 +784,8 @@ impl MaxFace {
         let max_v = f64::from(max_level) * eff_opacity;
         let (cx, cy, radius) = (W as f64 / 2.0, H as f64 / 2.0, 7.6);
         let delta = visual.speed - 1.0;
-        let spin_trail = if visual.touched && delta.abs() > 0.08 {
-            (delta.abs() / 1.2).clamp(0.0, 1.0)
+        let spin_trail = if visual.touched && delta.abs() > 0.04 {
+            (delta.abs() / 0.85).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -856,17 +856,17 @@ impl MaxFace {
         };
         let cyan = [0.0, 0.78, 1.0];
         let base = if color.iter().copied().fold(0.0, f64::max) > 0.08 { color } else { cyan };
-        let fast_fwd = if visual.speed > 1.06 {
-            ((visual.speed - 1.06) / 1.2).clamp(0.0, 1.0)
+        let fast_fwd = if visual.speed > 1.04 {
+            ((visual.speed - 1.04) / 0.90).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let slow_down = if visual.speed < 0.94 {
-            ((0.94 - visual.speed) / 0.85).clamp(0.0, 1.0)
+        let slow_down = if visual.speed < 0.96 {
+            ((0.96 - visual.speed) / 0.85).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let hold = if visual.touched && visual.speed <= 0.10 {
+        let hold = if visual.touched && visual.speed <= 0.08 {
             1.0
         } else {
             0.0

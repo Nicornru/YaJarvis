@@ -19,19 +19,19 @@ const BLOCK: usize = 240;
 /// Кусок без руки: кадр mp3 проходит целиком, как без пластинки.
 const WHOLE: usize = 4 * 1152;
 /// Кольцо замерло — рука ещё держит выбранную скорость, потом отпускает.
-const HOLD: f64 = 0.24 * RATE;
+const HOLD: f64 = 0.28 * RATE;
 /// Раскрутка после замедления (момент мотора), постоянная времени.
-const SPIN_UP: f64 = 0.14 * RATE;
+const SPIN_UP: f64 = 0.16 * RATE;
 /// Плавный возврат скорости после ускорения.
-const COAST_DOWN: f64 = 0.10 * RATE;
+const COAST_DOWN: f64 = 0.12 * RATE;
 /// Скорость сглажена, чтобы каждый щелчок кольца переходил мягко и без ступенек.
-const INERTIA: f64 = 0.018 * RATE;
-/// На сколько меняется скорость за один щелчок кольца (~5× мягче прежнего).
-const CLICK_SPEED: f64 = 0.12;
+const INERTIA: f64 = 0.025 * RATE;
+/// На сколько меняется скорость за один щелчок кольца (мягкий DJ-джог: ~2.5% за импульс).
+const CLICK_SPEED: f64 = 0.025;
 /// Назад музыка не откатывается: минимум — полная остановка.
 const MIN_SPEED: f64 = 0.0;
 /// Потолок ускорения: укладывается в запас буфера вперёд.
-const MAX_SPEED: f64 = 2.6;
+const MAX_SPEED: f64 = 2.2;
 /// Шорох иглы под рукой.
 const NEEDLE: f32 = 0.026;
 /// Плавный вход/выход аналоговой окраски винила (~30 мс), без щелчков.
@@ -689,7 +689,7 @@ mod tests {
         let mut prev_place = deck.place();
         let mut out = Vec::new();
         deck.turn(-STEP);
-        for _ in 0..24 {
+        for _ in 0..32 {
             assert!(deck.play(&mut out));
             assert!(deck.speed() >= 0.0, "скорость не должна быть отрицательной: {}", deck.speed());
             let now_place = deck.place();
@@ -697,16 +697,16 @@ mod tests {
             prev_place = now_place;
         }
         assert!(
-            (0.84..0.93).contains(&deck.speed()),
+            (0.96..0.99).contains(&deck.speed()),
             "1 щелчок против часовой должен мягко замедлять: {}",
             deck.speed()
         );
         assert!(deck.touched());
 
-        for _ in 0..4 {
+        for _ in 0..19 {
             deck.turn(-STEP);
         }
-        for _ in 0..24 {
+        for _ in 0..32 {
             assert!(deck.play(&mut out));
             assert!(deck.speed() >= 0.0);
             let now_place = deck.place();
@@ -714,15 +714,15 @@ mod tests {
             prev_place = now_place;
         }
         assert!(
-            (0.35..0.50).contains(&deck.speed()),
-            "5 щелчков против часовой: {}",
+            (0.45..0.55).contains(&deck.speed()),
+            "20 щелчков против часовой: {}",
             deck.speed()
         );
 
-        for _ in 0..7 {
+        for _ in 0..25 {
             deck.turn(-STEP);
         }
-        for _ in 0..24 {
+        for _ in 0..32 {
             assert!(deck.play(&mut out));
             assert!(deck.speed() >= 0.0);
             let now_place = deck.place();
@@ -731,7 +731,7 @@ mod tests {
         }
         assert!(
             deck.speed() < 0.05,
-            "12 щелчков против часовой должны тормозить почти до нуля: {}",
+            "45 щелчков против часовой должны тормозить почти до нуля: {}",
             deck.speed()
         );
     }
@@ -741,39 +741,39 @@ mod tests {
         let mut deck = Deck::new(true);
         let mut at = 0;
         run(&mut deck, &mut at, 1.0, tone, |_| 0.0);
-        for _ in 0..200 {
+        for _ in 0..250 {
             deck.push(&tone(at, 1152));
             at += 1152;
         }
         let mut out = Vec::new();
         deck.turn(STEP);
         let mut max_one = 1.0f64;
-        for _ in 0..24 {
+        for _ in 0..32 {
             assert!(deck.play(&mut out));
             max_one = max_one.max(deck.speed());
         }
         assert!(
-            (1.08..1.16).contains(&max_one),
-            "1 щелчок по часовой должен мягко ускорять (~5x ниже чувствительность): {max_one}"
-        );
-
-        for _ in 0..5 {
-            deck.turn(STEP);
-        }
-        let mut max_six = max_one;
-        for _ in 0..24 {
-            assert!(deck.play(&mut out));
-            max_six = max_six.max(deck.speed());
-        }
-        assert!(
-            (1.65..1.80).contains(&max_six),
-            "6 щелчков по часовой: {max_six}"
+            (1.015..1.035).contains(&max_one),
+            "1 щелчок по часовой должен очень мягко ускорять: {max_one}"
         );
 
         for _ in 0..19 {
             deck.turn(STEP);
         }
-        for _ in 0..30 {
+        let mut max_twenty = max_one;
+        for _ in 0..32 {
+            assert!(deck.play(&mut out));
+            max_twenty = max_twenty.max(deck.speed());
+        }
+        assert!(
+            (1.45..1.55).contains(&max_twenty),
+            "20 щелчков по часовой: {max_twenty}"
+        );
+
+        for _ in 0..40 {
+            deck.turn(STEP);
+        }
+        for _ in 0..32 {
             assert!(deck.play(&mut out));
         }
         assert!(
@@ -792,13 +792,13 @@ mod tests {
             deck.push(&tone(at, 1152));
             at += 1152;
         }
-        for _ in 0..3 {
+        for _ in 0..12 {
             deck.turn(STEP);
         }
         let mut max_speed = 1.0f64;
         let mut min_speed = 1.0f64;
         let mut out = Vec::new();
-        for _ in 0..180 {
+        for _ in 0..240 {
             deck.play(&mut out);
             max_speed = max_speed.max(deck.speed());
             min_speed = min_speed.min(deck.speed());
@@ -807,7 +807,7 @@ mod tests {
                 at += 1152;
             }
         }
-        assert!(max_speed > 1.28, "подкрутка вперёд должна ускорять: max={max_speed}");
+        assert!(max_speed > 1.24, "подкрутка вперёд должна ускорять: max={max_speed}");
         assert!(min_speed >= 0.99, "подкрутка вперёд не должна тормозить в тишину: min={min_speed}");
         assert!((deck.speed() - 1.0).abs() < 0.05, "должна плавно вернуться к 1.0x: end={}", deck.speed());
     }
@@ -839,13 +839,13 @@ mod tests {
         let mut at = 0;
         run(&mut deck, &mut at, 3.0, tone, |_| 0.0);
         let place_before = deck.place();
-        for _ in 0..10 {
+        for _ in 0..45 {
             deck.turn(-STEP);
         }
         let mut held = Vec::new();
         let mut out = Vec::new();
-        // Держим до истечения HOLD (0,24 с): к 0,22 с пластинка почти замерла без отката назад.
-        for _ in 0..44 {
+        // Держим до истечения HOLD (0,28 с): к 0,26 с пластинка почти замерла без отката назад.
+        for _ in 0..52 {
             if !deck.play(&mut out) {
                 deck.push(&tone(at, 1152));
                 at += 1152;
@@ -931,19 +931,19 @@ mod tests {
         }
         deck.set_active(true);
         deck.turn(STEP);
-        assert!((deck.goal_speed - 1.12).abs() < 1e-9, "{}", deck.goal_speed);
+        assert!((deck.goal_speed - 1.025).abs() < 1e-9, "{}", deck.goal_speed);
         deck.turn(STEP);
-        assert!((deck.goal_speed - 1.24).abs() < 1e-9, "{}", deck.goal_speed);
+        assert!((deck.goal_speed - 1.050).abs() < 1e-9, "{}", deck.goal_speed);
         deck.turn(STEP);
-        assert!((deck.goal_speed - 1.36).abs() < 1e-9, "{}", deck.goal_speed);
+        assert!((deck.goal_speed - 1.075).abs() < 1e-9, "{}", deck.goal_speed);
         deck.turn(-STEP);
         deck.turn(-STEP);
-        assert!((deck.goal_speed - 1.12).abs() < 1e-9, "{}", deck.goal_speed);
-        for _ in 0..20 {
+        assert!((deck.goal_speed - 1.025).abs() < 1e-9, "{}", deck.goal_speed);
+        for _ in 0..50 {
             deck.turn(-STEP);
         }
         assert_eq!(deck.goal_speed, 0.0);
-        for _ in 0..30 {
+        for _ in 0..100 {
             deck.turn(STEP);
         }
         assert_eq!(deck.goal_speed, MAX_SPEED);
