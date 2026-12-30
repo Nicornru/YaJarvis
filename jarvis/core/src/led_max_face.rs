@@ -240,6 +240,17 @@ pub(super) struct MaxFace {
     /// Насколько голова плывёт сама по себе: от 0 после пробуждения до `lively`.
     drift: f64,
     lively: f64,
+    /// Ритм музыки (подъём/кач головы, сжатие на бочке, смена поз на долях).
+    beat_count: u64,
+    beat_bob: Spring,
+    beat_sway: Spring,
+    beat_tilt: Spring,
+    beat_squash: Spring,
+    beat_energy: f64,
+    beat_kick: f64,
+    beat_hats: f64,
+    music_pose_idx: usize,
+    music_pose_beats: u32,
     seed: u32,
 }
 
@@ -263,6 +274,16 @@ impl Default for MaxFace {
             hear: 0.0,
             drift: 0.0,
             lively: 1.0,
+            beat_count: 0,
+            beat_bob: Spring::new(0.0),
+            beat_sway: Spring::new(0.0),
+            beat_tilt: Spring::new(0.0),
+            beat_squash: Spring::new(0.0),
+            beat_energy: 0.0,
+            beat_kick: 0.0,
+            beat_hats: 0.0,
+            music_pose_idx: 0,
+            music_pose_beats: 0,
             seed: 0x9e37_79b9,
         }
     }
@@ -526,6 +547,56 @@ impl MaxFace {
         }
     }
 
+    fn step_beat(&mut self, dt: f64, music: Option<&crate::music_meter::Sound>) {
+        let dt = dt.clamp(0.004, 0.08);
+        if let Some(s) = music
+            && (s.loud > 0.025 || s.kick > 0.04 || s.beat)
+        {
+            let target_energy = (s.loud * 0.75 + s.kick * 0.55).clamp(0.0, 1.0);
+            let tau = if target_energy > self.beat_energy { 0.04 } else { 0.22 };
+            self.beat_energy += (target_energy - self.beat_energy) * (1.0 - (-dt / tau).exp());
+            let kick_in = s.kick.max(if s.beat { 0.85 } else { 0.0 }).clamp(0.0, 1.0);
+            self.beat_kick = kick_in.max(self.beat_kick * (-dt / 0.12).exp());
+            let h_tau = if s.hats > self.beat_hats { 0.02 } else { 0.10 };
+            self.beat_hats += (s.hats.clamp(0.0, 1.0) - self.beat_hats) * (1.0 - (-dt / h_tau).exp());
+            if s.beat {
+                self.beat_count = self.beat_count.wrapping_add(1);
+                self.music_pose_beats = self.music_pose_beats.saturating_add(1);
+                let punch = s.kick.max(0.55);
+                self.beat_bob.vel += 18.0 * punch;
+                self.beat_squash.vel += 10.0 * punch;
+            }
+            let dir = if self.beat_count % 2 == 0 { 1.0 } else { -1.0 };
+            let bass = ((s.bands[0] + s.bands[1] + s.bands[2]) / 3.0).clamp(0.0, 1.0);
+            self.beat_bob.step(1.55 * self.beat_kick + 0.45 * bass, 34.0, 0.58, dt);
+            self.beat_sway.step(dir * (1.45 * self.beat_energy), 16.0, 0.68, dt);
+            self.beat_tilt.step(
+                dir * (0.12 * (0.4 + 0.6 * self.beat_kick.max(self.beat_energy))),
+                18.0,
+                0.68,
+                dt,
+            );
+            self.beat_squash.step(self.beat_kick, 36.0, 0.55, dt);
+        } else {
+            self.beat_energy *= (-dt / 0.22).exp();
+            if self.beat_energy < 0.002 {
+                self.beat_energy = 0.0;
+            }
+            self.beat_kick *= (-dt / 0.12).exp();
+            if self.beat_kick < 0.002 {
+                self.beat_kick = 0.0;
+            }
+            self.beat_hats *= (-dt / 0.10).exp();
+            if self.beat_hats < 0.002 {
+                self.beat_hats = 0.0;
+            }
+            self.beat_bob.step(0.0, 22.0, 0.78, dt);
+            self.beat_sway.step(0.0, 16.0, 0.78, dt);
+            self.beat_tilt.step(0.0, 16.0, 0.78, dt);
+            self.beat_squash.step(0.0, 24.0, 0.78, dt);
+        }
+    }
+
     /// Кадр матрицы 25×16 RGB888 (экран одноцветный, 256 уровней яркости).
     pub(super) fn render_screen(
         &mut self,
@@ -535,7 +606,35 @@ impl MaxFace {
         hear: f64,
         level: u8,
     ) -> ScreenPixels {
+        self.render_screen_with_music(expr, dt, voice, hear, None, level)
+    }
+
+    /// То же, но с реакцией глаз и эмоций на бит, бочку и тарелки музыки.
+    pub(super) fn render_screen_with_music(
+        &mut self,
+        expr: Expression,
+        dt: f64,
+        voice: Option<f64>,
+        hear: f64,
+        music: Option<&crate::music_meter::Sound>,
+        level: u8,
+    ) -> ScreenPixels {
         self.step(expr, dt, voice, hear);
+        self.step_beat(dt, music);
+        let beat_k = match expr {
+            Expression::Mode(Mode::Off) => 1.0,
+            Expression::Mood(
+                Mood::Happy | Mood::Laugh | Mood::Love | Mood::Kind | Mood::Surprised | Mood::Angry,
+            ) => 0.95,
+            Expression::Mood(Mood::Sad | Mood::Sleepy | Mood::Meh) => 0.50,
+            _ => 0.0,
+        };
+        let groove_on = beat_k > 0.0 && self.beat_energy > 0.01;
+        let sq = if groove_on {
+            self.beat_squash.pos.clamp(-0.3, 1.2) * beat_k
+        } else {
+            0.0
+        };
         let (kx, ky) = self.squash();
         let t = self.clock - self.turn.at;
         let act = self.turn.act;
@@ -546,11 +645,20 @@ impl MaxFace {
             let (dx, dy, dh) = self.tremble(side);
             let [fx, fy, turn, breath] = self.float();
             let [hx, hy, tilt] = self.head.map(|s| s.pos);
+            let (bhx, bhy, btilt) = if groove_on {
+                (self.beat_sway.pos * beat_k, self.beat_bob.pos * beat_k, self.beat_tilt.pos * beat_k)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
             // Закрытые глаза дышат вширь: по высоте черта держится одной строки.
             let open = smoothstep(1.5, 4.0, eye.h);
-            let (hx, hy, tilt) = (hx + fx, hy + fy * open, tilt + turn);
+            let (hx, hy, tilt) = (hx + fx + bhx, hy + fy * open + bhy, tilt + turn + btilt);
             eye.h += breath * open;
             eye.w += if open > 0.0 { -0.4 * breath * open } else { 1.6 * breath };
+            if groove_on {
+                eye.w *= (1.0 + 0.14 * sq).clamp(0.84, 1.22);
+                eye.h = (eye.h * (1.0 - 0.12 * sq + 0.09 * self.beat_hats * beat_k)).max(1.0);
+            }
             if act == Act::Sob {
                 // Дрожит верхнее веко, нижний край стоит.
                 eye.y -= dh / 2.0;
@@ -575,9 +683,13 @@ impl MaxFace {
             // Глаз не выходит за край стекла.
             let half = eye.h / 2.0;
             cy = cy.clamp(half.min(H as f64 / 2.0), (H as f64 - half).max(H as f64 / 2.0));
-            // Сердце бьётся два раза подряд, как настоящее.
+            // Сердце бьётся два раза подряд, а под музыку — прямо в бочку.
             let beat = |at: f64, k: f64| k * (-((t % 1.0 - at) / 0.07).powi(2)).exp();
-            let size = eye.w * (1.0 + beat(0.08, 0.14) + beat(0.30, 0.09));
+            let size = if groove_on && self.beat_energy > 0.05 && act == Act::Heart {
+                eye.w * (1.0 + 0.20 * self.beat_kick)
+            } else {
+                eye.w * (1.0 + beat(0.08, 0.14) + beat(0.30, 0.09))
+            };
             let wide = if act == Act::Heart { size } else { eye.w };
             let beside = (wide.min(EYE + 2.1) / 2.0 + 1.0).min(CX);
             cx = cx.clamp(beside, W as f64 - beside);
@@ -588,7 +700,11 @@ impl MaxFace {
             };
             if act == Act::Glow && whole {
                 let far = Eye { w: eye.w + 1.6, h: eye.h + 1.6, top: (4.2, 4.2), bottom: (4.2, 4.2), ..eye };
-                let halo = 0.42 * self.glow();
+                let halo = if groove_on {
+                    (0.42 * self.glow()).max(0.55 * self.beat_kick)
+                } else {
+                    0.42 * self.glow()
+                };
                 paint(&mut light, halo, (cx, cy), far.w.max(far.h), |x, y| { let (x, y) = local(x, y); far.depth(x, y, side) });
             }
             paint(&mut light, 1.0, (cx, cy), eye.w.max(eye.h).max(size), |x, y| {
@@ -603,13 +719,24 @@ impl MaxFace {
         if !matches!(act, Act::Heart | Act::Cross) {
             soften(&mut light, RIM * ((tall - 5.0) / 3.0).clamp(0.0, 1.0));
         }
-        if act == Act::Shine && self.motion == Motion::Rest {
-            // Искры под глазами: вспыхивают по одной и гаснут.
+        let hat_spark = groove_on && self.beat_hats > 0.35 && matches!(expr, Expression::Mode(Mode::Off));
+        if (act == Act::Shine || hat_spark) && self.motion == Motion::Rest {
+            // Искры под глазами: вспыхивают по одной и гаснут, а под музыку подмигивают в тарелки.
             const SPARKS: [(usize, usize); 7] = [(4, 12), (9, 14), (15, 13), (20, 12), (6, 15), (18, 15), (12, 12)];
             for (i, &(x, y)) in SPARKS.iter().enumerate() {
                 let p = (t * 1.7 + i as f64 * 0.37).fract();
+                let base_sp = if act == Act::Shine {
+                    0.75 * (1.0 - (p / 0.3 - 1.0).abs()).max(0.0)
+                } else {
+                    0.0
+                };
+                let hat_sp = if hat_spark && ((self.beat_count as usize + i) % 2 == 0) {
+                    0.80 * self.beat_hats
+                } else {
+                    0.0
+                };
                 let v = &mut light[y * W + x];
-                *v = v.max(0.75 * (1.0 - (p / 0.3 - 1.0).abs()).max(0.0));
+                *v = v.max(base_sp.max(hat_sp));
             }
         }
         let mut pixels = [0u8; SCREEN_BYTES];
@@ -761,7 +888,7 @@ impl MaxFace {
         } else {
             2.5
         };
-        let base_floor = 0.06 + 0.10 * energy;
+        let base_floor = 0.14 + 0.16 * energy;
         std::array::from_fn(|i| {
             let cw = (i as f64 - mark).rem_euclid(RING as f64);
             let ccw = RING as f64 - cw;
@@ -794,8 +921,47 @@ impl MaxFace {
         sound: &crate::music_meter::Sound,
         max_level: u8,
     ) -> ScreenPixels {
-        let energy = (sound.kick * 0.8 + sound.loud * 0.5).clamp(0.0, 1.0);
-        self.render_screen(Expression::Mode(Mode::Off), dt, Some(energy), sound.loud, max_level)
+        const MUSIC_POSES: [Act; 8] = [
+            Act::Dome,
+            Act::Plain,
+            Act::Smile,
+            Act::Curious,
+            Act::Shine,
+            Act::Glow,
+            Act::Dome,
+            Act::Wide,
+        ];
+        if self.shown == Some(Expression::Mode(Mode::Off)) && self.motion == Motion::Rest {
+            let big_drop = sound.beat && sound.kick > 0.85 && self.music_pose_beats >= 4;
+            let bar_end = sound.beat && self.music_pose_beats >= 8;
+            if bar_end || big_drop {
+                self.music_pose_beats = 0;
+                self.music_pose_idx = (self.music_pose_idx + 1) % MUSIC_POSES.len();
+                let target_act = if big_drop && self.music_pose_idx % 2 == 0 {
+                    Act::Smile
+                } else if big_drop {
+                    Act::Shine
+                } else {
+                    MUSIC_POSES[self.music_pose_idx]
+                };
+                let dir = if self.beat_count % 2 == 0 { 1.0 } else { -1.0 };
+                let next = Turn { act: target_act, at: self.clock, hold: 60.0, dir };
+                if Self::blinks_between(self.turn.act, next.act) {
+                    self.next = Some(next);
+                    self.begin(Motion::Close);
+                } else {
+                    self.turn = next;
+                }
+            }
+        }
+        self.render_screen_with_music(
+            Expression::Mode(Mode::Off),
+            dt,
+            None,
+            sound.loud,
+            Some(sound),
+            max_level,
+        )
     }
 
     /// Синхронная анимация 24-диодного RGB-кольца (`/dev/graphics/fb5`).
@@ -808,6 +974,20 @@ impl MaxFace {
         hear: f64,
         voice: f64,
         doa_deg: Option<f64>,
+    ) -> RingRgb {
+        self.render_ring_with_beat(expr, t, base_color, hear, voice, doa_deg, 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_ring_with_beat(
+        &self,
+        expr: Expression,
+        t: f64,
+        base_color: [f64; 3],
+        hear: f64,
+        voice: f64,
+        doa_deg: Option<f64>,
+        beat_kick: f64,
     ) -> RingRgb {
         use Expression::{Mode as M, Mood as E};
         let scale = |c: [f64; 3], k: f64| c.map(|v| (v * k).clamp(0.0, 1.0));
@@ -900,6 +1080,8 @@ impl MaxFace {
                 let breathe = |period: f64, lo: f64, hi: f64| {
                     lo + (hi - lo) * (0.5 - 0.5 * (TAU * t / period).cos())
                 };
+                let kick = beat_kick.clamp(0.0, 1.0);
+                let beat_mul = if kick > 0.01 { 0.68 + 0.32 * kick } else { 1.0 };
                 std::array::from_fn(|i| {
                     let frac = i as f64 / RING as f64;
                     let k = match mood {
@@ -919,7 +1101,8 @@ impl MaxFace {
                         Mood::Sleepy => breathe(5.0, 0.05, 0.25),
                         Mood::Meh => 0.20,
                     };
-                    scale(color, appear * k)
+                    let boosted = (k * beat_mul + if kick > 0.5 { 0.18 * kick } else { 0.0 }).clamp(0.0, 1.0);
+                    scale(color, appear * boosted)
                 })
             }
             M(Mode::Off) => [[0.0; 3]; RING],
@@ -1638,6 +1821,72 @@ mod tests {
             let ring = face.render_ring(expr, 0.8, [0.0, 0.78, 1.0], 0.3, 0.65, None);
             assert!(ring.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
             assert!(ring.iter().flatten().any(|&v| v > 0.05), "{expr:?}: кольцо тёмное");
+        }
+    }
+
+    #[test]
+    fn music_eyes_dance_to_beats_and_switch_poses() {
+        use crate::music_meter::{BANDS, Sound};
+        let silent = Sound { dt: DT, ..Sound::default() };
+        let beat = Sound {
+            bands: [0.9; BANDS],
+            peaks: [0.95; BANDS],
+            kick: 0.95,
+            hats: 0.8,
+            loud: 0.85,
+            tone: 0.5,
+            beat: true,
+            dt: DT,
+        };
+        let mut face_calm = MaxFace::default();
+        let mut face_beat = MaxFace::default();
+        for _ in 0..30 {
+            face_calm.render_music_eyes(DT, &silent, 255);
+            face_beat.render_music_eyes(DT, &silent, 255);
+        }
+        let calm_frame = face_calm.render_music_eyes(DT, &silent, 255);
+        let beat_frame = face_beat.render_music_eyes(DT, &beat, 255);
+        assert_ne!(calm_frame, beat_frame, "music eyes must react on beat");
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..100 {
+            let s = if i % 6 == 0 { &beat } else { &silent };
+            face_beat.render_music_eyes(DT, s, 255);
+            seen.insert(face_beat.turn.act);
+            if let Some(n) = face_beat.next {
+                seen.insert(n.act);
+            }
+        }
+        assert!(seen.len() >= 2, "music eyes should transition poses across beats: {seen:?}");
+    }
+
+    #[test]
+    fn mood_emotions_pulse_to_music_beats() {
+        use crate::music_meter::{BANDS, Sound};
+        let silent = Sound { dt: DT, ..Sound::default() };
+        let beat = Sound {
+            bands: [0.95; BANDS],
+            peaks: [0.95; BANDS],
+            kick: 0.95,
+            hats: 0.5,
+            loud: 0.9,
+            tone: 0.5,
+            beat: true,
+            dt: DT,
+        };
+        for mood in [Mood::Happy, Mood::Love] {
+            let expr = Expression::Mood(mood);
+            let mut f_silent = MaxFace::default();
+            let mut f_music = MaxFace::default();
+            for _ in 0..30 {
+                f_silent.render_screen_with_music(expr, DT, None, 0.0, None, 255);
+                f_music.render_screen_with_music(expr, DT, None, 0.0, Some(&silent), 255);
+            }
+            let a = f_silent.render_screen_with_music(expr, DT, None, 0.0, None, 255);
+            let b = f_music.render_screen_with_music(expr, DT, None, 0.0, Some(&beat), 255);
+            assert_ne!(a, b, "{mood:?} must dance to music beat");
+            let r_silent = f_silent.render_ring_with_beat(expr, 0.8, [1.0, 0.5, 0.2], 0.0, 0.0, None, 0.0);
+            let r_beat = f_music.render_ring_with_beat(expr, 0.8, [1.0, 0.5, 0.2], 0.0, 0.0, None, 0.95);
+            assert_ne!(r_silent, r_beat, "{mood:?} ring must pulse to music beat");
         }
     }
 }

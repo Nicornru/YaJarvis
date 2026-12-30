@@ -2745,6 +2745,11 @@ impl St {
             let since = now.saturating_duration_since(show.start).as_secs_f64();
             let left = show.until.saturating_duration_since(now).as_secs_f64();
             let fade = (since / 0.2).min(left / 0.3).clamp(0.0, 1.0);
+            let music_sound = (self.mode == Mode::Off
+                && (self.midi.music.is_some()
+                    || self.midi.brightness > 0.004
+                    || crate::music_meter::live_16k_audible()))
+                .then(|| self.midi.meter.frame(now));
             if let Some(max) = &mut self.station_max {
                 max.paint_expression(
                     Expression::Mood(show.mood),
@@ -2758,6 +2763,7 @@ impl St {
                     ring_bright * fade,
                     self.eyes,
                     true,
+                    music_sound.as_ref(),
                     now,
                 );
             }
@@ -2788,6 +2794,7 @@ impl St {
                         ring_bright,
                         self.eyes,
                         true,
+                        None,
                         now,
                     );
                 }

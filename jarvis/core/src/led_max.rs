@@ -879,6 +879,7 @@ impl MaxPanel {
         ring_bright: f64,
         show_eyes: bool,
         priority: bool,
+        music: Option<&crate::music_meter::Sound>,
         now: Instant,
     ) {
         self.exit = None;
@@ -892,7 +893,7 @@ impl MaxPanel {
         let fade_in = (now.saturating_duration_since(enter_start).as_secs_f64() / ENTER_FADE_S).clamp(0.0, 1.0);
         if show_eyes {
             let level = (255.0 * screen_bright.clamp(0.25, 1.0)).round() as u8;
-            let frame = self.face.render_screen(expr, dt, voice, hear, level);
+            let frame = self.face.render_screen_with_music(expr, dt, voice, hear, music, level);
             if !self.screen.draw(&frame, fade_in, now) {
                 self.give_way();
                 return;
@@ -902,7 +903,8 @@ impl MaxPanel {
         }
         if self.ring.is_some() {
             let ring_rgb = ring_override.copied().unwrap_or_else(|| {
-                self.face.render_ring(expr, since, ring_color, hear, voice.unwrap_or(0.0), doa_deg)
+                let kick = music.map_or(0.0, |s| s.kick);
+                self.face.render_ring_with_beat(expr, since, ring_color, hear, voice.unwrap_or(0.0), doa_deg, kick)
             });
             let kind = match expr {
                 Expression::Mood(_) => 3,
@@ -938,13 +940,14 @@ impl MaxPanel {
         let start = *self.enter_started.get_or_insert(now);
         let fade = (now.saturating_duration_since(start).as_secs_f64() / ENTER_FADE_S).clamp(0.0, 1.0);
         let level = (255.0 * screen_bright.clamp(0.35, 1.0)).round() as u8;
-        if !self.screen.draw(&face::MaxFace::render_record(visual, energy, 1.0, level), fade, now) {
-            self.give_way();
-            return;
+        let screen_ok = self.screen.draw(&face::MaxFace::render_record(visual, energy, 1.0, level), fade, now);
+        if !screen_ok {
+            self.enter_started = None;
+            self.eq_shown = false;
         }
         if self.ring.is_some() {
             let rgb = face::MaxFace::render_record_ring(visual, energy, 1.0, color);
-            self.paint_ring_rgb(&rgb, ring_bright.clamp(0.25, 1.0), 8, false, true, now);
+            self.paint_ring_rgb(&rgb, ring_bright.clamp(0.45, 1.0), 8, false, true, now);
         }
         self.frames += 1;
     }
@@ -1137,6 +1140,7 @@ mod tests {
             1.0,
             true,
             true,
+            None,
             t0,
         );
         let ring = fs::read(&fb5).unwrap();
@@ -1158,6 +1162,7 @@ mod tests {
             1.0,
             true,
             true,
+            None,
             t0 + Duration::from_millis(300),
         );
         panel.begin_exit(t0 + Duration::from_millis(320));
@@ -1214,6 +1219,7 @@ mod tests {
             1.0,
             true,
             true,
+            None,
             Instant::now(),
         );
         let alice_ring = vec![99u8; RING_BYTES];
@@ -1299,7 +1305,7 @@ mod tests {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         let paint = |panel: &mut MaxPanel, at| panel.paint_expression(Expression::Mode(Mode::Speaking), 0.5, Some(0.5), 0.0, None,
-            [0.0, 0.8, 1.0], None, 1.0, 1.0, true, true, at);
+            [0.0, 0.8, 1.0], None, 1.0, 1.0, true, true, None, at);
         for i in 0..30 { paint(&mut panel, ms(i * 20)); }
         // Часов не видно, и новой минуты тоже.
         for (at, shade) in [(600, 90), (1600, 95)] {

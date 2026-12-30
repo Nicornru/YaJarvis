@@ -28,7 +28,7 @@ const INERTIA: f64 = 0.0038 * RATE;
 /// Быстрее пластинку рукой не разогнать.
 const FASTEST: f64 = 8.0;
 /// Первый шаг: темп руки ещё неизвестен.
-const FIRST_STEP: f64 = 0.042 * RATE;
+const FIRST_STEP: f64 = 0.062 * RATE;
 const SLOWEST_STEP: f64 = 0.16 * RATE;
 const QUICKEST_STEP: f64 = 0.008 * RATE;
 /// Шорох иглы под рукой.
@@ -121,6 +121,14 @@ impl Deck {
         }
     }
 
+    pub fn is_colored(&self) -> bool {
+        self.active || self.active_env > 0.0
+    }
+
+    pub fn advance_passthrough(&mut self, frames: usize) {
+        self.head = (self.head + frames as f64).min(self.music.len() as f64);
+    }
+
     pub fn speed(&self) -> f64 {
         self.speed
     }
@@ -162,9 +170,15 @@ impl Deck {
             } else {
                 FIRST_STEP
             };
+            let base = if self.platter == Platter::Nudge {
+                self.target.max(self.head)
+            } else {
+                self.head
+            };
             self.platter = Platter::Nudge;
-            self.target = self.head + pace + seconds * RATE;
-            self.travel = pace * 1.15;
+            let max_ahead = self.head + 2.0 * RATE;
+            self.target = (base + pace + seconds * RATE).min(max_ahead);
+            self.travel = (pace * 1.38).max(0.062 * RATE);
             self.since_step = 0.0;
             return;
         }
@@ -176,7 +190,7 @@ impl Deck {
             FIRST_STEP
         };
         self.target = (self.target + seconds * RATE).max(0.0);
-        self.travel = pace * 1.15;
+        self.travel = pace * 1.30;
         self.since_step = 0.0;
     }
 
@@ -492,12 +506,13 @@ pub fn supported() -> bool {
     crate::hardware::station_model().id == "max"
 }
 
-/// `KEY_PAGEUP` и `KEY_PAGEDOWN` — щелчок кольца вправо и влево.
+/// `KEY_PAGEUP`/`KEY_VOLUMEUP` и `KEY_PAGEDOWN`/`KEY_VOLUMEDOWN` — щелчок кольца вправо и влево.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn clicks(kind: u16, code: u16, value: i32) -> i32 {
     match (kind, code, value) {
-        (1, 104, 1 | 2) => 1,
-        (1, 109, 1 | 2) => -1,
+        (1, 104 | 115, 1 | 2) => 1,
+        (1, 109 | 114, 1 | 2) => -1,
+        (2, 7 | 8, v) if v != 0 => v.signum(),
         _ => 0,
     }
 }
@@ -567,7 +582,7 @@ mod ring {
                 .open(format!("/dev/input/event{n}"))
                 .map_err(|e| format!("поворотное кольцо: {e}"))?;
             const EVIOCGRAB: u32 = 0x4004_4590;
-            if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1) } != 0 {
+            if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1usize as *const libc::c_void) } != 0 {
                 return Err(format!("поворотное кольцо занято: {}", std::io::Error::last_os_error()));
             }
             Ok(Self(file))
@@ -576,24 +591,58 @@ mod ring {
         pub fn follow(mut self, generation: u64) {
             const SIZE: usize = 2 * std::mem::size_of::<std::ffi::c_long>() + 8;
             let mut buf = [0u8; SIZE * 32];
+            let mut total_clicks: u64 = 0;
+            let mut logged_first = false;
             while !expired(generation, Instant::now()) {
                 let mut poll = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
                 if unsafe { libc::poll(&mut poll, 1, 200) } <= 0 {
                     continue;
                 }
-                let Ok(n) = self.0.read(&mut buf) else { break };
-                let sum: i32 = buf[..n - n % SIZE]
-                    .chunks_exact(SIZE)
-                    .map(|event| {
-                        let event = &event[SIZE - 8..];
-                        clicks(
-                            u16::from_le_bytes([event[0], event[1]]),
-                            u16::from_le_bytes([event[2], event[3]]),
-                            i32::from_le_bytes([event[4], event[5], event[6], event[7]]),
-                        )
-                    })
-                    .sum();
+                let mut sum = 0i32;
+                loop {
+                    match self.0.read(&mut buf) {
+                        Ok(0) => {
+                            let mut mode = mode();
+                            if mode.as_ref().is_some_and(|mode| mode.generation == generation) {
+                                *mode = None;
+                            }
+                            drop(mode);
+                            log::info!("Винил-режим выключен, кольцо снова меняет громкость (щелчков: {total_clicks})");
+                            return;
+                        }
+                        Ok(n) => {
+                            sum += buf[..n - n % SIZE]
+                                .chunks_exact(SIZE)
+                                .map(|event| {
+                                    let event = &event[SIZE - 8..];
+                                    clicks(
+                                        u16::from_le_bytes([event[0], event[1]]),
+                                        u16::from_le_bytes([event[2], event[3]]),
+                                        i32::from_le_bytes([event[4], event[5], event[6], event[7]]),
+                                    )
+                                })
+                                .sum::<i32>();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => {
+                            log::warn!("винил-режим: чтение кольца завершилось: {e}");
+                            let mut mode = mode();
+                            if mode.as_ref().is_some_and(|mode| mode.generation == generation) {
+                                *mode = None;
+                            }
+                            drop(mode);
+                            log::info!("Винил-режим выключен, кольцо снова меняет громкость (щелчков: {total_clicks})");
+                            return;
+                        }
+                    }
+                }
                 if sum != 0 {
+                    total_clicks += sum.unsigned_abs() as u64;
+                    if !logged_first {
+                        logged_first = true;
+                        log::info!("Винил-режим: кольцо крутится ({sum:+})");
+                    }
                     turned(generation, sum, Instant::now());
                 }
             }
@@ -602,7 +651,7 @@ mod ring {
                 *mode = None;
             }
             drop(mode);
-            log::info!("Винил-режим выключен, кольцо снова меняет громкость");
+            log::info!("Винил-режим выключен, кольцо снова меняет громкость (щелчков: {total_clicks})");
         }
     }
 }
@@ -811,9 +860,34 @@ mod tests {
     fn only_ring_clicks_count() {
         assert_eq!(clicks(1, 104, 1), 1);
         assert_eq!(clicks(1, 109, 1), -1);
+        assert_eq!(clicks(1, 115, 1), 1);
+        assert_eq!(clicks(1, 114, 1), -1);
+        assert_eq!(clicks(2, 8, 2), 1);
+        assert_eq!(clicks(2, 7, -3), -1);
+        assert_eq!(clicks(2, 8, 0), 0);
         assert_eq!(clicks(1, 104, 0), 0);
         assert_eq!(clicks(0, 104, 1), 0);
-        assert_eq!(clicks(1, 115, 1), 0);
+    }
+
+    #[test]
+    fn rapid_clockwise_nudge_accumulates_target_smoothly() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 0.5, tone, |_| 0.0);
+        for _ in 0..80 {
+            deck.push(&tone(at, 1152));
+            at += 1152;
+        }
+        deck.set_active(true);
+        deck.turn(STEP);
+        let first_target = deck.target;
+        deck.turn(STEP);
+        let second_target = deck.target;
+        deck.turn(STEP);
+        let third_target = deck.target;
+        assert!(second_target > first_target + 0.05 * RATE, "{first_target} -> {second_target}");
+        assert!(third_target > second_target + 0.05 * RATE, "{second_target} -> {third_target}");
+        assert!(third_target <= deck.head + 2.0 * RATE + 1e-6);
     }
 
     #[test]

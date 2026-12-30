@@ -828,6 +828,7 @@ pub(crate) struct PluginOutput {
     lead: Option<Lead>,
     eq: MusicEq,
     speaker: Option<Speaker>,
+    deck: Option<crate::vinyl::Deck>,
 }
 
 struct Speaker {
@@ -852,6 +853,14 @@ impl PluginOutput {
     }
 
     pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
+        Self::route_with_vinyl(slot, request, crate::vinyl::supported()).await
+    }
+
+    pub(crate) async fn route_with_vinyl(
+        slot: &mut Option<Self>,
+        request: Value,
+        vinyl_enabled: bool,
+    ) -> Result<Value, String> {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         let raw = request["pcm"].as_str().filter(|s| s.len() <= 30720).ok_or("PCM")?;
         if request["first"] == true {
@@ -866,7 +875,42 @@ impl PluginOutput {
         if raw.is_empty() {
             if let Some(output) = slot {
                 let mut drained = true;
-                if let Some(lead) = output.lead.as_mut() {
+                if let Some(deck) = output.deck.as_mut()
+                    && deck.behind() > 0.0
+                    && (crate::vinyl::active() || deck.touched() || deck.is_colored())
+                {
+                    let mut out_frames = Vec::with_capacity(4096);
+                    let mut chunk = Vec::with_capacity(240);
+                    while out_frames.len() < 4096 {
+                        let (vinyl_on, turn) =
+                            crate::vinyl::sync_deck(deck.place(), deck.speed(), deck.touched());
+                        deck.set_active(vinyl_on);
+                        deck.turn(turn);
+                        if !deck.play(&mut chunk) {
+                            break;
+                        }
+                        out_frames.extend_from_slice(&chunk);
+                    }
+                    if !out_frames.is_empty() {
+                        let mut bytes = Vec::with_capacity(out_frames.len() * 4);
+                        for &(l, r) in &out_frames {
+                            let ls = (l * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                            let rs = (r * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                            bytes.extend_from_slice(&ls.to_le_bytes());
+                            bytes.extend_from_slice(&rs.to_le_bytes());
+                        }
+                        if let Some(lead) = output.lead.as_mut() {
+                            lead.push(&bytes, &mut output.eq, false, &mut local)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            output.eq.process_s16le(&mut bytes);
+                            local = bytes;
+                        }
+                        drained = false;
+                    }
+                }
+                if drained && let Some(lead) = output.lead.as_mut() {
                     lead.output(&mut local).await.map_err(|e| e.to_string())?;
                     drained = lead.queue.is_empty();
                 }
@@ -900,9 +944,19 @@ impl PluginOutput {
         }
         if slot.is_none() {
             if let Some(lead) = lead_now {
-                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None });
-            } else if mixer.is_some() || crate::mp3_stream::eq_active() {
-                *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None });
+                *slot = Some(Self {
+                    lead: Some(lead),
+                    eq: MusicEq::new(),
+                    speaker: None,
+                    deck: vinyl_enabled.then(|| crate::vinyl::Deck::new(true)),
+                });
+            } else if mixer.is_some() || crate::mp3_stream::eq_active() || vinyl_enabled {
+                *slot = Some(Self {
+                    lead: None,
+                    eq: MusicEq::new(),
+                    speaker: None,
+                    deck: vinyl_enabled.then(|| crate::vinyl::Deck::new(true)),
+                });
             }
         }
         let Some(output) = slot else {
@@ -911,6 +965,64 @@ impl PluginOutput {
         let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
+        }
+        if let Some(deck) = output.deck.as_mut() {
+            let frames: Vec<crate::vinyl::Frame> = bytes
+                .chunks_exact(4)
+                .map(|c| {
+                    let l = i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0;
+                    let r = i16::from_le_bytes([c[2], c[3]]) as f32 / 32768.0;
+                    (l, r)
+                })
+                .collect();
+            deck.push(&frames);
+            let (vinyl_on, turn) =
+                crate::vinyl::sync_deck(deck.place(), deck.speed(), deck.touched());
+            deck.set_active(vinyl_on);
+            deck.turn(turn);
+            if !vinyl_on && !deck.touched() && !deck.is_colored() {
+                deck.advance_passthrough(frames.len());
+                if output.lead.is_none() && mixer.is_none() && !crate::mp3_stream::eq_active() {
+                    let mut resp = json!({"active": true, "paced": false, "pcm": raw});
+                    if let Some(dev) = bt_device {
+                        resp["device"] = dev.into();
+                    }
+                    return Ok(resp);
+                }
+            } else {
+                if vinyl_on
+                    && deck.behind() < 0.55
+                    && !deck.touched()
+                    && output.lead.is_none()
+                    && mixer.is_none()
+                {
+                    let mut resp = json!({"active": true, "paced": false, "pcm": ""});
+                    if let Some(dev) = bt_device {
+                        resp["device"] = dev.into();
+                    }
+                    return Ok(resp);
+                }
+                let mut out_frames = Vec::with_capacity(frames.len());
+                let mut chunk = Vec::with_capacity(240);
+                while out_frames.len() < frames.len() {
+                    let (v_on, v_turn) =
+                        crate::vinyl::sync_deck(deck.place(), deck.speed(), deck.touched());
+                    deck.set_active(v_on);
+                    deck.turn(v_turn);
+                    if !deck.play(&mut chunk) {
+                        break;
+                    }
+                    out_frames.extend_from_slice(&chunk);
+                }
+                bytes.clear();
+                bytes.reserve(out_frames.len() * 4);
+                for &(l, r) in &out_frames {
+                    let ls = (l * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                    let rs = (r * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                    bytes.extend_from_slice(&ls.to_le_bytes());
+                    bytes.extend_from_slice(&rs.to_le_bytes());
+                }
+            }
         }
         let paced = if let Some(lead) = output.lead.as_mut() {
             lead.push(&bytes, &mut output.eq, false, &mut local).await.map_err(|e| e.to_string())?;
@@ -1088,5 +1200,75 @@ mod tests {
         group.last.store(0, Release);
         assert!(group.is_detached());
         assert_eq!(group.peers.load(Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn plugin_output_supports_youtube_vinyl_detection_and_scratch() {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        let _ = crate::vinyl::stop();
+        let make_chunk = |from: usize, frames: usize| {
+            let mut pcm = Vec::with_capacity(frames * 4);
+            for i in from..from + frames {
+                let s = ((i as f32 * 220.0 * std::f32::consts::TAU / 48_000.0).sin() * 14_000.0) as i16;
+                pcm.extend_from_slice(&s.to_le_bytes());
+                pcm.extend_from_slice(&s.to_le_bytes());
+            }
+            B64.encode(pcm)
+        };
+        let mut slot = None;
+        let first_raw = make_chunk(0, 1024);
+        let resp = PluginOutput::route_with_vinyl(
+            &mut slot,
+            json!({"first": true, "pcm": first_raw}),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["active"], true);
+        assert_eq!(resp["pcm"], first_raw, "passthrough must preserve exact pcm");
+        assert!(crate::vinyl::has_music(), "YouTube PCM must mark vinyl::has_music() = true");
+
+        // Feed ~1s of history so deck can scratch backward & forward.
+        for i in 1..48 {
+            let _ = PluginOutput::route_with_vinyl(
+                &mut slot,
+                json!({"pcm": make_chunk(i * 1024, 1024)}),
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        // Enable vinyl mode via internal state in unit test.
+        let deck_place_before = slot.as_ref().unwrap().deck.as_ref().unwrap().place();
+        assert!(deck_place_before > 0.9, "place={deck_place_before}");
+        // Activate deck directly and scratch backward then forward.
+        if let Some(d) = slot.as_mut().and_then(|s| s.deck.as_mut()) {
+            d.set_active(true);
+            d.turn(-0.15);
+        }
+        let scratched = PluginOutput::route_with_vinyl(
+            &mut slot,
+            json!({"pcm": make_chunk(48 * 1024, 1024)}),
+            true,
+        )
+        .await
+        .unwrap();
+        let out_b64 = scratched["pcm"].as_str().unwrap();
+        assert!(!out_b64.is_empty(), "scratched pcm must be returned");
+        let out_bytes = B64.decode(out_b64).unwrap();
+        assert!(out_bytes.len() >= 4 && out_bytes.len() % 4 == 0);
+        assert!(crate::vinyl::visual().is_none());
+
+        // Drain empty pcm chunks until slot clears.
+        for _ in 0..40 {
+            if slot.is_none() {
+                break;
+            }
+            let _ = PluginOutput::route_with_vinyl(&mut slot, json!({"pcm": ""}), true)
+                .await
+                .unwrap();
+        }
+        assert!(slot.is_none(), "slot must clear on empty drain");
+        let _ = crate::vinyl::stop();
     }
 }

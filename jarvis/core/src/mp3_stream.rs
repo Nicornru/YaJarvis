@@ -31,7 +31,8 @@ const LEAD: Duration = Duration::from_millis(350);
 /// В винил-режиме звук идёт за рукой, поэтому запас почти не держим.
 const HAND_LEAD: Duration = Duration::from_millis(20);
 /// В режиме диджея держим декодированный запас впереди, чтобы ускорение не упиралось в сеть.
-const VINYL_LOOKAHEAD_SECS: f64 = 1.2;
+const VINYL_LOOKAHEAD_SECS: f64 = 1.5;
+const VINYL_REFILL_SECS: f64 = 0.65;
 /// Смена трека вручную, пока играл прежний (веб, голос, свайп): старый уходит по косинусу, новый
 /// входит по синусу (постоянная мощность). Пользователь просил минимум — только чтобы не щёлкнуло.
 /// Сам по себе трек доигрывает до конца, поэтому автопереход сюда не попадает.
@@ -500,11 +501,11 @@ fn output_for_sink(sink: &MusicSink, bt_pcm: Option<&str>, low_latency: bool) ->
     }
     match sink {
         MusicSink::AndroidStereo(bin) => {
-            let bursts = if low_latency { "2" } else { "6" };
+            let (chunk, bursts) = if low_latency { ("256", "2") } else { ("512", "6") };
             let mut command = tokio::process::Command::new(bin);
             command
                 .env_remove("LD_LIBRARY_PATH")
-                .args(["--rate", "48000", "--channels", "2", "--chunk", "512", "--buffer-bursts", bursts]);
+                .args(["--rate", "48000", "--channels", "2", "--chunk", chunk, "--buffer-bursts", bursts]);
             command
         }
         MusicSink::Mini1(helper) => {
@@ -1076,14 +1077,35 @@ async fn stream_mp3(
             }
             deck.push(&resampled);
         }
-        // В режиме диджея слегка добираем декодированный буфер вперёд для плавного ускорения.
-        if crate::vinyl::active() && group.is_none() && !eof && deck.behind() < VINYL_LOOKAHEAD_SECS {
-            for _ in 0..6 {
-                if buf.len() < 4096 {
+        // В режиме диджея добираем и поток, и декодированный буфер вперёд, чтобы вращение вперёд не упиралось в конец буфера.
+        if crate::vinyl::active() && !eof && deck.behind() < VINYL_LOOKAHEAD_SECS {
+            for _ in 0..24 {
+                while !eof && buf.len() < MIN_BUFFER_BYTES {
+                    match stream.next().await {
+                        Some(Ok(chunk)) => {
+                            bytes_received = bytes_received.saturating_add(chunk.len() as u64);
+                            buf.extend_from_slice(&chunk);
+                        }
+                        Some(Err(_)) => {
+                            eof = true;
+                            break;
+                        }
+                        None => {
+                            eof = true;
+                            break;
+                        }
+                    }
+                }
+                if buf.is_empty() {
                     break;
                 }
                 let (c2, r2) = decoder.decode(&buf, &mut pcm_f32);
                 if c2 == 0 {
+                    if !eof && let Some(Ok(chunk)) = stream.next().await {
+                        bytes_received = bytes_received.saturating_add(chunk.len() as u64);
+                        buf.extend_from_slice(&chunk);
+                        continue;
+                    }
                     break;
                 }
                 buf.drain(..c2);
@@ -1116,10 +1138,9 @@ async fn stream_mp3(
             }
         }
         loop {
-            // Группе колонок нужен общий ровный поток, крутить его рукой нельзя.
             let (vinyl_on, turn) = crate::vinyl::sync_deck(deck.place(), deck.speed(), deck.touched());
-            deck.set_active(vinyl_on && group.is_none());
-            deck.turn(if group.is_none() { turn } else { 0.0 });
+            deck.set_active(vinyl_on);
+            deck.turn(turn);
             if !deck.play(&mut resampled) {
                 break;
             }
@@ -1220,6 +1241,9 @@ async fn stream_mp3(
             // затухание дошло до нуля: дальше не пишем, aplay доигрывает буфер и выходит сам
             if fading.is_some_and(|(pos, total)| pos >= total) {
                 break 'track;
+            }
+            if crate::vinyl::active() && !eof && deck.behind() < VINYL_REFILL_SECS {
+                break;
             }
         }
         if eof_flush {
@@ -1547,9 +1571,11 @@ rmdir busy
         let sink = MusicSink::AndroidStereo(PathBuf::from("/data/local/jarvis/aaudio-sink"));
         let normal = output_for_sink(&sink, None, false);
         let normal_args: Vec<_> = normal.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(normal_args.windows(2).any(|w| w == ["--chunk", "512"]), "{normal_args:?}");
         assert!(normal_args.windows(2).any(|w| w == ["--buffer-bursts", "6"]), "{normal_args:?}");
         let low = output_for_sink(&sink, None, true);
         let low_args: Vec<_> = low.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(low_args.windows(2).any(|w| w == ["--chunk", "256"]), "{low_args:?}");
         assert!(low_args.windows(2).any(|w| w == ["--buffer-bursts", "2"]), "{low_args:?}");
     }
 }
