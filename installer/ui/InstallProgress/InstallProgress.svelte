@@ -96,7 +96,7 @@
 
   function resultTitle(result) {
     if (result.error) return "Нужна ваша помощь.";
-    if (result.warning) return "Настройте автозапуск.";
+    if (result.warning) return result.warning.includes("автозапуск") ? "Настройте автозапуск." : "Готово.";
     if (result.reboot_needed) return "Нужна перезагрузка.";
     if (restoring) return "Бэкап восстановлен.";
     return "Всё готово.";

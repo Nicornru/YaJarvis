@@ -10,6 +10,7 @@
 
   const steps = ["Колонка", "Проверка", "Настройки", "Установка"];
   const selectedSpeaker = writable(null);
+  const sshHint = writable(null);
   const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   let { api, upload, version } = $props();
@@ -29,6 +30,11 @@
   function selectSpeaker(speaker) {
     selectedSpeaker.set(speaker);
     currentStep = 2;
+  }
+
+  function switchToSsh(ip, port) {
+    sshHint.set({ ip, port: port || 2222, ts: Date.now() });
+    currentStep = 1;
   }
 
   function showProgress(nextOperation) {
@@ -81,7 +87,7 @@
         {/each}
       </ol>
       <section id="s1" class={styles.card} hidden={currentStep !== 1}>
-        <SpeakerDiscovery {api} onSelect={selectSpeaker}/>
+        <SpeakerDiscovery {api} {sshHint} onSelect={selectSpeaker}/>
       </section>
       <section id="s2" class={styles.card} hidden={currentStep !== 2}>
         <DeviceCheck
@@ -90,6 +96,7 @@
           {selectedSpeaker}
           onBack={() => (currentStep = 1)}
           onContinue={() => (currentStep = 3)}
+          onSwitchSsh={switchToSsh}
           onRestored={() => showProgress("restore")}
           onUninstalled={() => showProgress("uninstall")}
         />

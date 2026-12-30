@@ -11,7 +11,7 @@ use jarvis_station::backup::{
     BackupManifest, DATA_PREFIX, MANIFEST_NAME, MAX_SINGLE_FILE, MAX_UNPACKED, MAX_ZIP,
     RESTORE_PLUGINS_FILE, pending_rust_plugins, validate_manifest, verify_and_prepare_file,
 };
-use serde::{Deserialize, Deserializer, Serialize, de};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,9 +19,11 @@ use std::{
     io::{Cursor, ErrorKind, Read, Seek},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::io::AsyncWriteExt;
 
 mod adb;
 mod discovery;
@@ -46,6 +48,29 @@ const TAP_CHANGED: &str = "jarvis-tap-changed";
 const MAX_PAYLOAD: usize = 40 << 20;
 const INSTALL_RESERVE_KIB: u64 = 1024;
 const DEFAULT_ADB_PORT: u16 = 5555;
+const DEFAULT_SSH_PORT: u16 = 2222;
+const ANDROID_STAGE: &str = "/data/local/tmp/jarvis-setup-stage";
+const ANDROID_ROOT_DIR: &str = "/data/local/jarvis";
+const ANDROID_REV5_DIR: &str = "/data/local/tmp/yj-rev5";
+const ANDROID_PAYLOAD: &str = "station-android-arm64.zip";
+const KNOWN_MAX_VQE_SHA256: &str =
+    "f9b71b6ff3ef47a75a659ccedda0c215be821846779cf7052220e2e29c9cd2e3";
+const ANDROID_REQUIRED: &[&str] = &[
+    "jarvisd",
+    "wake.bin",
+    "oww.bin",
+    "wake_oww.bin",
+    "aaudio-sink",
+    "mini1-pcm",
+    "dns-stub",
+    "libyandexvqe.so",
+    "max-mic.sh",
+    "start-max.sh",
+    "stop-max.sh",
+    "vqe-bridge",
+    "max-rev5.sh",
+];
+const ANDROID_OPTIONAL: &[&str] = &["spotcmd"];
 const PANEL_PORTS: &[u16] = &[8080, 8088, 8081, 8090];
 const STOP_OLD_JARVIS_SH: &str = r#"if [ -x "$d/jarvisd.sh" ]; then
     pids=""
@@ -88,7 +113,7 @@ const STOP_OLD_JARVIS_SH: &str = r#"if [ -x "$d/jarvisd.sh" ]; then
 fi
 rm -f /tmp/jarvisd/port /tmp/jarvisd/rust.ready"#;
 const INVALID_ADB_ADDRESS: &str =
-    "Укажите IPv4-адрес колонки. Порт от 1 до 65535 можно добавить через двоеточие, например 192.168.1.50:5556";
+    "Укажите IPv4-адрес колонки. Порт от 1 до 65535 можно добавить через двоеточие, например 192.168.1.50:5556 (или ssh://root@192.168.1.50:2222)";
 const MODELS: [&str; 3] = ["wake.bin", "oww.bin", "wake_oww.bin"];
 const REQUIRED: &[&str] = &[
     "jarvisd",
@@ -138,16 +163,60 @@ struct Job {
     boot_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Transport {
+    Adb,
+    Ssh {
+        user: String,
+        key_path: String,
+        password: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConnTarget {
+    addr: SocketAddrV4,
+    transport: Transport,
+}
+
+impl ConnTarget {
+    fn adb(addr: SocketAddrV4) -> Self {
+        Self { addr, transport: Transport::Adb }
+    }
+
+    fn is_ssh(&self) -> bool {
+        matches!(self.transport, Transport::Ssh { .. })
+    }
+
+    fn transport_name(&self) -> &'static str {
+        if self.is_ssh() { "ssh" } else { "adb" }
+    }
+
+    fn display(&self) -> String {
+        match &self.transport {
+            Transport::Adb => self.addr.to_string(),
+            Transport::Ssh { user, .. } => format!("ssh://{user}@{}", self.addr),
+        }
+    }
+}
+
 #[derive(Default, Serialize)]
 struct Speaker {
     ip: String,
     adb_address: String,
+    transport: String,
+    ssh_port: Option<u16>,
     model: String,
     arch: String,
     userland: String,
     installed: String,
     root: bool,
     android: bool,
+    android_sdk: Option<u32>,
+    android_release: String,
+    android_mode: String,
+    android_mic_ready: bool,
+    notes: Vec<String>,
     free_mb: u64,
     staging_mb: u64,
     ram_mb: u64,
@@ -158,6 +227,10 @@ struct Speaker {
     storage: Storage,
     #[serde(skip)]
     mini1_pcm: bool,
+    #[serde(skip)]
+    su_bin: Option<String>,
+    #[serde(skip)]
+    has_aaudio: bool,
 }
 
 #[derive(Default)]
@@ -180,7 +253,7 @@ impl Footprint {
         let bio = format!("jarvis-bio-{userland}");
         let mut result = Self { flash_kib: INSTALL_RESERVE_KIB, temp_kib: INSTALL_RESERVE_KIB };
         for (&name, &bytes) in files {
-            if name == "mini1-pcm" && !mini1_pcm {
+            if name == "mini1-pcm" && !mini1_pcm && userland != "android-arm64" {
                 continue;
             }
             if matches!(name, "jarvis-vqe-armhf" | "jarvis-vqe-arm64") && name != vqe {
@@ -223,42 +296,154 @@ impl Speaker {
 
 #[derive(Deserialize)]
 struct Address {
-    #[serde(rename = "ip", deserialize_with = "deserialize_adb_address")]
-    adb_address: SocketAddrV4,
+    ip: String,
+    #[serde(default)]
+    transport: String,
+    #[serde(default)]
+    ssh_user: String,
+    #[serde(default)]
+    ssh_key: String,
+    #[serde(default)]
+    ssh_password: String,
+}
+
+impl Address {
+    fn to_conn(&self) -> Result<ConnTarget, String> {
+        parse_target_str(&self.ip, &self.transport, &self.ssh_user, &self.ssh_key, &self.ssh_password)
+    }
 }
 
 #[derive(Deserialize)]
 struct Install {
-    #[serde(rename = "ip", deserialize_with = "deserialize_adb_address")]
-    adb_address: SocketAddrV4,
+    ip: String,
+    #[serde(default)]
+    transport: String,
+    #[serde(default)]
+    ssh_user: String,
+    #[serde(default)]
+    ssh_key: String,
+    #[serde(default)]
+    ssh_password: String,
     #[serde(default)]
     password: String,
     #[serde(default)]
     timezone: String,
     #[serde(default)]
     backup_id: String,
+    #[serde(default)]
+    android_no_mic: bool,
+}
+
+impl Install {
+    fn to_conn(&self) -> Result<ConnTarget, String> {
+        parse_target_str(&self.ip, &self.transport, &self.ssh_user, &self.ssh_key, &self.ssh_password)
+    }
 }
 
 #[derive(Deserialize)]
 struct Restore {
-    #[serde(rename = "ip", deserialize_with = "deserialize_adb_address")]
-    adb_address: SocketAddrV4,
+    ip: String,
+    #[serde(default)]
+    transport: String,
+    #[serde(default)]
+    ssh_user: String,
+    #[serde(default)]
+    ssh_key: String,
+    #[serde(default)]
+    ssh_password: String,
     backup_id: String,
 }
 
-fn deserialize_adb_address<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<SocketAddrV4, D::Error> {
-    let input = String::deserialize(deserializer)?;
+impl Restore {
+    fn to_conn(&self) -> Result<ConnTarget, String> {
+        parse_target_str(&self.ip, &self.transport, &self.ssh_user, &self.ssh_key, &self.ssh_password)
+    }
+}
+
+fn valid_ssh_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 32
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn parse_ipv4_with_default_port(input: &str, default_port: u16) -> Result<SocketAddrV4, String> {
     let input = input.trim();
     if let Ok(ip) = input.parse::<Ipv4Addr>() {
-        return Ok(SocketAddrV4::new(ip, DEFAULT_ADB_PORT));
+        return Ok(SocketAddrV4::new(ip, default_port));
     }
     input
         .parse::<SocketAddrV4>()
         .ok()
         .filter(|address| address.port() != 0)
-        .ok_or_else(|| de::Error::custom(INVALID_ADB_ADDRESS))
+        .ok_or_else(|| INVALID_ADB_ADDRESS.to_string())
+}
+
+fn parse_target_str(
+    raw: &str,
+    transport: &str,
+    ssh_user: &str,
+    ssh_key: &str,
+    ssh_password: &str,
+) -> Result<ConnTarget, String> {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix("ssh://") {
+        let rest = rest.trim_end_matches('/');
+        let (url_user, host_part) = match rest.split_once('@') {
+            Some((u, h)) => (u.trim(), h.trim()),
+            None => ("", rest),
+        };
+        let user = if !url_user.is_empty() {
+            url_user
+        } else if !ssh_user.trim().is_empty() {
+            ssh_user.trim()
+        } else {
+            "root"
+        };
+        if !valid_ssh_user(user) {
+            return Err("Некорректное имя пользователя SSH".into());
+        }
+        let addr = parse_ipv4_with_default_port(host_part, DEFAULT_SSH_PORT)?;
+        return Ok(ConnTarget {
+            addr,
+            transport: Transport::Ssh {
+                user: user.to_string(),
+                key_path: ssh_key.trim().to_string(),
+                password: ssh_password.to_string(),
+            },
+        });
+    }
+    if transport.trim().eq_ignore_ascii_case("ssh") {
+        let (inline_user, host_part) = match raw.split_once('@') {
+            Some((u, h)) => (u.trim(), h.trim()),
+            None => ("", raw),
+        };
+        let user = if !inline_user.is_empty() {
+            inline_user
+        } else if !ssh_user.trim().is_empty() {
+            ssh_user.trim()
+        } else {
+            "root"
+        };
+        if !valid_ssh_user(user) {
+            return Err("Некорректное имя пользователя SSH".into());
+        }
+        let addr = parse_ipv4_with_default_port(host_part, DEFAULT_SSH_PORT)?;
+        return Ok(ConnTarget {
+            addr,
+            transport: Transport::Ssh {
+                user: user.to_string(),
+                key_path: ssh_key.trim().to_string(),
+                password: ssh_password.to_string(),
+            },
+        });
+    }
+    if !transport.trim().is_empty() && !transport.trim().eq_ignore_ascii_case("adb") {
+        return Err("Неизвестный способ подключения (нужен adb или ssh)".into());
+    }
+    let addr = parse_ipv4_with_default_port(raw, DEFAULT_ADB_PORT)?;
+    Ok(ConnTarget::adb(addr))
 }
 
 struct Scratch(PathBuf);
@@ -285,20 +470,8 @@ pub enum CliMode {
     Serve { skip_panel_check: bool },
 }
 
-fn parse_adb_address_str(input: &str) -> Result<SocketAddrV4, String> {
-    let input = input.trim();
-    if let Ok(ip) = input.parse::<Ipv4Addr>() {
-        return Ok(SocketAddrV4::new(ip, DEFAULT_ADB_PORT));
-    }
-    input
-        .parse::<SocketAddrV4>()
-        .ok()
-        .filter(|address| address.port() != 0)
-        .ok_or_else(|| INVALID_ADB_ADDRESS.to_string())
-}
-
 pub async fn run_check_cli(raw_addr: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let adb_address = parse_adb_address_str(raw_addr)?;
+    let conn = parse_target_str(raw_addr, "", "", "", "")?;
     let app = Arc::new(Setup {
         token: token()?,
         address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -308,7 +481,7 @@ pub async fn run_check_cli(raw_addr: &str) -> Result<(), Box<dyn std::error::Err
         adb: tokio::sync::OnceCell::new(),
         scanning: tokio::sync::Mutex::new(()),
     });
-    let speaker = app.inspect(adb_address).await?;
+    let speaker = app.inspect_conn(&conn).await?;
     println!("{}", serde_json::to_string_pretty(&speaker)?);
     Ok(())
 }
@@ -507,11 +680,11 @@ impl Setup {
     async fn adb(&self, args: &[&str], seconds: u64) -> Result<String, String> {
         let path = self.adb.get_or_try_init(adb::prepare).await?;
         let mut cmd = tokio::process::Command::new(path);
-        let result = tokio::time::timeout(
-            Duration::from_secs(seconds),
-            cmd.args(args).kill_on_drop(true).output(),
-        )
-        .await
+        cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000);
+        let result = tokio::time::timeout(Duration::from_secs(seconds), cmd.output())
+            .await
         .map_err(|_| "ADB не ответил вовремя")?
         .map_err(|error| format!("Не удалось запустить ADB: {error}"))?;
         let stdout = String::from_utf8_lossy(&result.stdout);
@@ -534,17 +707,226 @@ impl Setup {
         Ok(stdout.trim().to_owned())
     }
 
+    async fn shell_timeout(
+        &self,
+        target: SocketAddrV4,
+        script: &str,
+        seconds: u64,
+    ) -> Result<String, String> {
+        let wrapped = wrap_shell_v1(script);
+        let raw = self
+            .adb(&["-s", &target.to_string(), "shell", "-x", &wrapped], seconds)
+            .await?;
+        match parse_shell_v1_output(&raw) {
+            Ok(out) => Ok(out),
+            Err((rc, body)) => match adb_error_detail(&body, "") {
+                Some(detail) => Err(format!("ADB не выполнил шаг «команда на колонке» (код {rc}): {detail}")),
+                None => Err(format!("ADB не выполнил шаг «команда на колонке» (код {rc})")),
+            },
+        }
+    }
+
     async fn shell(&self, target: SocketAddrV4, script: &str) -> Result<String, String> {
-        self.adb(&["-s", &target.to_string(), "shell", script], 40)
+        self.shell_timeout(target, script, 40).await
+    }
+
+    async fn ssh_command(
+        &self,
+        conn: &ConnTarget,
+        remote_cmd: &str,
+        stdin_bytes: Option<&[u8]>,
+        seconds: u64,
+    ) -> Result<Vec<u8>, String> {
+        let Transport::Ssh { user, key_path, password } = &conn.transport else {
+            return Err("Внутренняя ошибка: ожидалось подключение по SSH".into());
+        };
+        let mut cmd = tokio::process::Command::new("ssh");
+        let _askpass = if !password.is_empty() {
+            let scratch = Scratch::new()?;
+            let pass_file = scratch.0.join("pass.txt");
+            std::fs::write(&pass_file, password.as_bytes()).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&pass_file, std::fs::Permissions::from_mode(0o600));
+            }
+            #[cfg(windows)]
+            let script_path = {
+                let p = scratch.0.join("askpass.cmd");
+                let body = format!("@echo off\r\ntype \"{}\"\r\n", pass_file.display());
+                std::fs::write(&p, body.as_bytes()).map_err(|e| e.to_string())?;
+                p
+            };
+            #[cfg(not(windows))]
+            let script_path = {
+                use std::os::unix::fs::PermissionsExt;
+                let p = scratch.0.join("askpass.sh");
+                let body = format!("#!/bin/sh\ncat {}\n", sh_quote(&pass_file.to_string_lossy()));
+                std::fs::write(&p, body.as_bytes()).map_err(|e| e.to_string())?;
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+                p
+            };
+            cmd.env("SSH_ASKPASS", &script_path)
+                .env("SSH_ASKPASS_REQUIRE", "force")
+                .env("DISPLAY", "1");
+            Some(scratch)
+        } else {
+            cmd.args(["-o", "BatchMode=yes"]);
+            None
+        };
+        let null_hosts = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        cmd.args([
+            "-o", "StrictHostKeyChecking=no",
+            "-o", &format!("UserKnownHostsFile={null_hosts}"),
+            "-o", "LogLevel=ERROR",
+            "-o", "ConnectTimeout=8",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3",
+            "-p", &conn.addr.port().to_string(),
+        ]);
+        if !key_path.is_empty() {
+            cmd.args(["-i", key_path]);
+        }
+        cmd.arg(format!("{user}@{}", conn.addr.ip()));
+        cmd.arg(remote_cmd);
+        cmd.stdin(if stdin_bytes.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                "На компьютере не найден клиент ssh (OpenSSH). Установите его или подключитесь по ADB.".into()
+            } else {
+                format!("Не удалось запустить SSH: {e}")
+            }
+        })?;
+        if let Some(bytes) = stdin_bytes
+            && let Some(mut stdin) = child.stdin.take()
+        {
+            let write_fut = async {
+                stdin.write_all(bytes).await?;
+                stdin.shutdown().await
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(seconds), write_fut).await;
+        }
+        let output = tokio::time::timeout(Duration::from_secs(seconds), child.wait_with_output())
             .await
+            .map_err(|_| "SSH не ответил вовремя".to_string())?
+            .map_err(|e| format!("Ошибка ожидания SSH: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(msg) = ssh_connection_error(&stderr).or_else(|| ssh_connection_error(&stdout)) {
+                return Err(msg.into());
+            }
+            return match adb_error_detail(&stderr, &stdout) {
+                Some(detail) => Err(format!("SSH не выполнил команду ({}): {detail}", output.status)),
+                None => Err(format!("SSH не выполнил команду ({})", output.status)),
+            };
+        }
+        Ok(output.stdout)
+    }
+
+    async fn conn_connect(&self, conn: &ConnTarget) -> Result<(), String> {
+        if !conn.addr.ip().is_private() {
+            return Err("Нужен IP вашей колонки в домашней сети".into());
+        }
+        if conn.is_ssh() {
+            self.ssh_command(conn, "true", None, 12).await?;
+            Ok(())
+        } else {
+            self.adb(&["connect", &conn.addr.to_string()], 10).await?;
+            Ok(())
+        }
+    }
+
+    async fn conn_shell(
+        &self,
+        conn: &ConnTarget,
+        script: &str,
+        su_bin: Option<&str>,
+    ) -> Result<String, String> {
+        let unix = normalize_sh_script(script);
+        if conn.is_ssh() {
+            let out = self
+                .ssh_command(conn, "sh -s", Some(unix.as_bytes()), 40)
+                .await?;
+            return Ok(String::from_utf8_lossy(&out).trim().to_owned());
+        }
+        if let Some(su) = su_bin {
+            let cmd = format!("{su} -c {}", sh_quote(&unix));
+            return self.shell(conn.addr, &cmd).await;
+        }
+        self.shell(conn.addr, &unix).await
+    }
+
+    async fn conn_push(&self, conn: &ConnTarget, path: &Path, remote_path: &str) -> Result<(), String> {
+        if conn.is_ssh() {
+            let bytes = std::fs::read(path).map_err(|e| format!("Не удалось прочитать {}: {e}", path.display()))?;
+            let secs = push_seconds(bytes.len() as u64);
+            let cmd = format!("cat > {}", sh_quote(remote_path));
+            self.ssh_command(conn, &cmd, Some(&bytes), secs).await?;
+            return Ok(());
+        }
+        self.push(conn.addr, path, remote_path).await
+    }
+
+    async fn conn_pull(&self, conn: &ConnTarget, remote_path: &str, path: &Path) -> Result<(), String> {
+        if conn.is_ssh() {
+            let cmd = format!("cat {}", sh_quote(remote_path));
+            let out = self.ssh_command(conn, &cmd, None, 60).await?;
+            std::fs::write(path, &out).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        self.pull(conn.addr, remote_path, path).await
+    }
+
+    async fn probe_adb_su(&self, target: SocketAddrV4) -> Option<String> {
+        let found = self
+            .shell(
+                target,
+                "for s in /sbin/su /system/xbin/su /system/bin/su /vendor/bin/su; do [ -x \"$s\" ] && echo \"$s\"; done; command -v su 2>/dev/null || true",
+            )
+            .await
+            .unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        for line in found.lines() {
+            let cand = line.trim();
+            if cand.is_empty() || cand.starts_with("/odm/") || !seen.insert(cand.to_string()) {
+                continue;
+            }
+            let cmd = format!("{cand} -c 'id -u' </dev/null 2>/dev/null");
+            if let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                self.shell(target, &cmd),
+            )
+            .await
+                && out.trim() == "0"
+            {
+                return Some(cand.to_string());
+            }
+        }
+        None
     }
 
     async fn inspect(&self, target: SocketAddrV4) -> Result<Speaker, String> {
-        if !target.ip().is_private() {
-            return Err("Нужен IP вашей колонки в домашней сети".into());
+        self.inspect_conn(&ConnTarget::adb(target)).await
+    }
+
+    async fn inspect_conn(&self, conn: &ConnTarget) -> Result<Speaker, String> {
+        let target = conn.addr;
+        self.conn_connect(conn).await?;
+        let os_marker = self
+            .conn_shell(
+                conn,
+                "if [ -f /system/build.prop ] || [ -x /system/bin/app_process ] || [ -x /system/bin/app_process64 ]; then echo android; else echo linux; fi",
+                None,
+            )
+            .await?;
+        if os_marker.trim() == "android" {
+            return self.inspect_android(conn).await;
         }
-        self.adb(&["connect", &target.to_string()], 10).await?;
-        let info = self.shell(target, r#"PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; export PATH; id -u; uname -m; head -c 160 /proc/device-tree/model 2>/dev/null | tr -d '\000\n'; printf '\n'; df -k /data 2>/dev/null | awk 'END{print $4}'; awk '/MemTotal/{print $2}' /proc/meminfo; b=$({ dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -An -tu1 2>/dev/null || od -An -tu1 -N20 /system/vendor/quasar/maind 2>/dev/null || hexdump -v -n 20 -e '1/1 "%u "' /system/vendor/quasar/maind 2>/dev/null || dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -t u1 2>/dev/null; } | tr '\n' ' '); if [ -z "$(printf '%s' "$b" | tr -d ' \t')" ] && [ -f /system/vendor/quasar/maind ]; then if [ -r /lib/ld-linux-aarch64.so.1 ] && [ ! -r /lib/ld-linux-armhf.so.3 ]; then b=elf_arm64; elif [ -r /lib/ld-linux-armhf.so.3 ] && [ ! -r /lib/ld-linux-aarch64.so.1 ]; then b=elf_armhf; fi; fi; printf '%s\n' "$b"; m=""; test -d /etc/init.d || m="${m}init.d,"; command -v start-stop-daemon >/dev/null || m="${m}start-stop-daemon,"; if [ -z "$m" ]; then echo ready; else echo "missing:${m%,}"; fi
+        let info = self.conn_shell(conn, r#"PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; export PATH; id -u; uname -m; head -c 160 /proc/device-tree/model 2>/dev/null | tr -d '\000\n'; printf '\n'; df -k /data 2>/dev/null | awk 'END{print $4}'; awk '/MemTotal/{print $2}' /proc/meminfo; b=$({ dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -An -tu1 2>/dev/null || od -An -tu1 -N20 /system/vendor/quasar/maind 2>/dev/null || hexdump -v -n 20 -e '1/1 "%u "' /system/vendor/quasar/maind 2>/dev/null || dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -t u1 2>/dev/null; } | tr '\n' ' '); if [ -z "$(printf '%s' "$b" | tr -d ' \t')" ] && [ -f /system/vendor/quasar/maind ]; then if [ -r /lib/ld-linux-aarch64.so.1 ] && [ ! -r /lib/ld-linux-armhf.so.3 ]; then b=elf_arm64; elif [ -r /lib/ld-linux-armhf.so.3 ] && [ ! -r /lib/ld-linux-aarch64.so.1 ]; then b=elf_armhf; fi; fi; printf '%s\n' "$b"; m=""; test -d /etc/init.d || m="${m}init.d,"; command -v start-stop-daemon >/dev/null || m="${m}start-stop-daemon,"; if [ -z "$m" ]; then echo ready; else echo "missing:${m%,}"; fi
 d=/data/opt/jarvisd
 if [ -f "$d/jarvisd.prev-rust" ]; then du -k "$d/jarvisd.prev-rust" 2>/dev/null | awk '{print $1}'; else echo 0; fi
 df -k /tmp 2>/dev/null | awk 'END{print $4}'
@@ -552,7 +934,7 @@ for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 
 if command -v aplay >/dev/null; then echo aplay; else echo missing; fi
 if [ -r /lib/ld-linux-armhf.so.3 ] && [ -r /system/vendor/quasar/libs/libasound.so.2 ]; then
     tr -d '\000' 2>/dev/null </proc/device-tree/amlogic-dt-id || true
-fi"#).await?;
+fi"#, None).await?;
         let fields: Vec<_> = info.lines().collect();
         let field = |i: usize| fields.get(i).map_or("", |s| s.trim());
         let root = field(0) == "0";
@@ -563,9 +945,10 @@ fi"#).await?;
         };
         let userland = parse_elf_userland(field(5));
         let installed = self
-            .shell(
-                target,
+            .conn_shell(
+                conn,
                 "test ! -x /data/opt/jarvisd/jarvisd || /data/opt/jarvisd/jarvisd version",
+                None,
             )
             .await
             .unwrap_or_default();
@@ -574,6 +957,7 @@ fi"#).await?;
         let mut sp = Speaker {
             ip: target.ip().to_string(),
             adb_address: target.to_string(),
+            transport: conn.transport_name().into(),
             model: field(2).into(),
             arch: arch.into(),
             userland: userland.into(),
@@ -594,9 +978,10 @@ fi"#).await?;
         // В дереве устройств у Станции 2 написано «Station Midi»: показываем модель по той же
         // таблице, что и ядро, иначе владелец Станции 2 видит в установщике «Миди».
         let ids = self
-            .shell(
-                target,
+            .conn_shell(
+                conn,
                 "tr '\\000' ' ' </proc/device-tree/compatible 2>/dev/null; echo; tr -d '\\000' </proc/device-tree/amlogic-dt-id 2>/dev/null; echo; grep -o '\"deviceType\" *: *\"[^\"]*\"' /system/vendor/quasar/quasar.cfg 2>/dev/null",
+                None,
             )
             .await
             .unwrap_or_default();
@@ -607,9 +992,10 @@ fi"#).await?;
             sp.model = known.name.into();
         }
         let launch_info = self
-            .shell(
-                target,
+            .conn_shell(
+                conn,
                 "if [ -f /data/opt/jarvisd/no-alice ] && grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts 2>/dev/null; then echo 1; else echo 0; fi; cat /system/vendor/quasar/launch.json 2>/dev/null",
+                None,
             )
             .await
             .unwrap_or_default();
@@ -628,6 +1014,149 @@ fi"#).await?;
             && let Some(dir) = payload_dir().0
             && let Ok(file) = std::fs::File::open(dir.join(format!("station-{}.zip", sp.arch)))
             && let Ok(files) = package_sizes(file)
+            && let Err(error) = sp.check_space(&files)
+        {
+            sp.problems.push(error);
+        }
+        Ok(sp)
+    }
+
+    async fn inspect_android(&self, conn: &ConnTarget) -> Result<Speaker, String> {
+        let target = conn.addr;
+        let initial_uid = self
+            .conn_shell(conn, "id -u", None)
+            .await
+            .unwrap_or_default();
+        let mut su_bin = None;
+        if !conn.is_ssh() && initial_uid.trim() != "0" {
+            su_bin = self.probe_adb_su(target).await;
+        }
+        let probe = r#"id -u
+uname -m
+df -k /data 2>/dev/null | awk 'END{print $4}'
+awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null
+df -k /data/local/tmp 2>/dev/null | awk 'END{print $4}'
+getprop ro.product.model 2>/dev/null || true
+getprop ro.product.device 2>/dev/null || true
+getprop ro.yndx.quasar.platform 2>/dev/null || true
+getprop ro.build.version.sdk 2>/dev/null || true
+getprop ro.build.version.release 2>/dev/null || true
+getprop ro.boot.hardware.revision 2>/dev/null || true
+getprop ro.build.display.id 2>/dev/null || true
+if [ -f /system/vendor/quasar/maind ]; then echo 1; else echo 0; fi
+if [ -f /system/lib64/libaaudio.so ]; then echo 1; else echo 0; fi
+if grep -q ' /vendor/lib/soundfx ' /proc/mounts 2>/dev/null; then
+    echo mounted
+elif [ -r /vendor/lib/soundfx/libyandexvqe.so ]; then
+    sha256sum /vendor/lib/soundfx/libyandexvqe.so 2>/dev/null | awk '{print $1}'
+else
+    echo unreadable
+fi
+head -c 160 /proc/device-tree/model 2>/dev/null | tr -d '\000\n' || true
+echo
+if [ -x /data/local/jarvis/jarvisd ]; then
+    /data/local/jarvis/jarvisd version 2>/dev/null || true
+elif [ -x /data/opt/jarvisd/jarvisd ]; then
+    /data/opt/jarvisd/jarvisd version 2>/dev/null || true
+elif [ -x /data/local/tmp/yj-rev5/jarvisd ]; then
+    /data/local/tmp/yj-rev5/jarvisd version 2>/dev/null || true
+else
+    echo
+fi
+for model in wake.bin oww.bin wake_oww.bin; do
+    if [ -e "/data/local/jarvis/data/$model" ] || [ -e "/data/local/tmp/yj-rev5/$model" ]; then
+        echo 1
+    else
+        echo 0
+    fi
+done"#;
+        let info = self.conn_shell(conn, probe, su_bin.as_deref()).await?;
+        let lines: Vec<&str> = info.lines().collect();
+        let field = |i: usize| lines.get(i).map_or("", |s| s.trim());
+        let uid: u32 = field(0).parse().unwrap_or(u32::MAX);
+        let root = uid == 0;
+        let arch = match field(1) {
+            "aarch64" | "arm64" => "arm64",
+            "armv7l" | "armv8l" => "armv7",
+            _ => "",
+        };
+        let free_kb = field(2).parse::<u64>().unwrap_or(0);
+        let ram_kb = field(3).parse::<u64>().unwrap_or(0);
+        let temp_kb = field(4).parse::<u64>().unwrap_or(0);
+        let prop_model = field(5);
+        let prop_device = field(6);
+        let prop_platform = field(7);
+        let sdk = field(8).parse::<u32>().ok();
+        let release = field(9);
+        let hw_rev = field(10);
+        let display_id = field(11);
+        let has_maind = field(12) == "1";
+        let has_aaudio = field(13) == "1";
+        let vqe_state = field(14);
+        let dt_model = field(15);
+        let installed = field(16);
+        let ssh_port = if !root && !conn.is_ssh() && probe_tcp_port(*target.ip(), DEFAULT_SSH_PORT).await {
+            Some(DEFAULT_SSH_PORT)
+        } else {
+            None
+        };
+        let known = jarvis_station::model::detect(prop_platform, prop_device, prop_model, dt_model);
+        let model_name = if known.id != "unknown" {
+            known.name.to_string()
+        } else if !dt_model.is_empty() {
+            dt_model.to_string()
+        } else if !prop_model.is_empty() {
+            prop_model.to_string()
+        } else {
+            "Android Станция".to_string()
+        };
+        let class = classify_android(
+            arch,
+            uid,
+            known.id,
+            prop_model,
+            sdk,
+            hw_rev,
+            display_id,
+            has_maind,
+            vqe_state,
+            ssh_port,
+        );
+        let mut sp = Speaker {
+            ip: target.ip().to_string(),
+            adb_address: conn.display(),
+            transport: conn.transport_name().into(),
+            ssh_port,
+            model: model_name,
+            arch: arch.into(),
+            userland: class.userland.into(),
+            installed: installed.into(),
+            root,
+            android: true,
+            android_sdk: sdk,
+            android_release: release.into(),
+            android_mode: class.mode.into(),
+            android_mic_ready: class.mic_ready,
+            notes: class.notes,
+            free_mb: free_kb / 1024,
+            staging_mb: free_kb / 1024,
+            ram_mb: ram_kb / 1024,
+            problems: class.problems,
+            storage: Storage {
+                flash_kib: free_kb,
+                previous_kib: 0,
+                temp_kib: temp_kb,
+                present_models: std::array::from_fn(|i| field(17 + i) == "1"),
+            },
+            mini1_pcm: false,
+            su_bin,
+            has_aaudio,
+            ..Default::default()
+        };
+        if sp.problems.is_empty()
+            && let Some(dir) = payload_dir().0
+            && let Ok(file) = std::fs::File::open(dir.join(ANDROID_PAYLOAD))
+            && let Ok(files) = android_package_sizes(file)
             && let Err(error) = sp.check_space(&files)
         {
             sp.problems.push(error);
@@ -749,11 +1278,168 @@ async fn scan(State(app): State<App>) -> Response {
     speakers.sort_by(|a, b| a.ip.cmp(&b.ip).then_with(|| a.adb_address.cmp(&b.adb_address)));
     reply(StatusCode::OK, json!({"speakers":speakers}))
 }
+fn ssh_connection_error(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    if text.contains("permission denied") || text.contains("authentication failed") {
+        Some("Не удалось войти по SSH. Проверьте SSH-ключ, пользователя или пароль.")
+    } else if text.contains("connection refused") {
+        Some("Колонка отклонила подключение к порту SSH. Проверьте, что dropbear/SSH запущен.")
+    } else if text.contains("timed out") {
+        Some("Порт SSH не ответил вовремя. Проверьте IP и порт SSH колонки.")
+    } else if text.contains("no route to host") || text.contains("unreachable") {
+        Some("Компьютер не видит колонку по сети. Проверьте её IP и локальное подключение.")
+    } else if text.contains("connection reset") || text.contains("closed by remote host") {
+        Some("Соединение SSH с колонкой оборвалось. Повторите попытку.")
+    } else {
+        None
+    }
+}
+
+async fn probe_tcp_port(ip: Ipv4Addr, port: u16) -> bool {
+    tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
+}
+
+struct AndroidClassification {
+    mode: &'static str,
+    userland: &'static str,
+    mic_ready: bool,
+    notes: Vec<String>,
+    problems: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_android(
+    arch: &str,
+    uid: u32,
+    model_id: &str,
+    prop_model: &str,
+    sdk: Option<u32>,
+    hw_rev: &str,
+    display_id: &str,
+    has_maind: bool,
+    vqe_state: &str,
+    ssh_port: Option<u16>,
+) -> AndroidClassification {
+    let mut notes = Vec::new();
+    let mut problems = Vec::new();
+    let root = uid == 0;
+    if arch != "arm64" {
+        problems.push("Для Android-сборки нужна архитектура ARM64 (aarch64)".into());
+        return AndroidClassification {
+            mode: "",
+            userland: "",
+            mic_ready: false,
+            notes,
+            problems,
+        };
+    }
+    if root && prop_model == "yandexstation_2" && sdk.is_some_and(|s| s >= 26) {
+        let mic_ready = vqe_state == "mounted"
+            || vqe_state
+                .split_whitespace()
+                .next()
+                .is_some_and(|h| h.eq_ignore_ascii_case(KNOWN_MAX_VQE_SHA256));
+        if !mic_ready {
+            let short_hash = vqe_state
+                .split_whitespace()
+                .next()
+                .unwrap_or("неизвестно");
+            let short_hash = if short_hash.len() > 12 { &short_hash[..12] } else { short_hash };
+            let build = if display_id.is_empty() { "неизвестная сборка" } else { display_id };
+            notes.push(format!(
+                "Прошивка ({build}) пока не в списке проверенных для mic_tee (sha256: {short_hash}…). Джарвис установится в режиме панели без перехвата микрофона, чтобы не нарушить звук; пришлите этот хэш разработчикам."
+            ));
+        }
+        notes.push(
+            "Без записи в /system, /vendor и автозагрузку — после перезагрузки колонки повторите запуск через start-max.sh или JarvisSetup."
+                .into(),
+        );
+        return AndroidClassification {
+            mode: "max-root",
+            userland: "android-arm64",
+            mic_ready,
+            notes,
+            problems,
+        };
+    }
+    if root && has_maind {
+        notes.push(
+            "Экспериментальная установка для Станции 1 (Android 6): ядро, кольцо I2C, биометрия jarvis-bio, dns-stub и Bionic spotcmd."
+                .into(),
+        );
+        return AndroidClassification {
+            mode: "station1-root",
+            userland: "android-arm64",
+            mic_ready: false,
+            notes,
+            problems,
+        };
+    }
+    if root {
+        let mode = if model_id == "duomax" { "duomax-root" } else { "android-root" };
+        notes.push(
+            "Экспериментальная установка для Android ARM64: панель, звук AAudio (если доступен) и базовые функции без перехвата микрофона."
+                .into(),
+        );
+        return AndroidClassification {
+            mode,
+            userland: "android-arm64",
+            mic_ready: false,
+            notes,
+            problems,
+        };
+    }
+    if uid == 2000
+        && prop_model == "yandexstation_2"
+        && sdk == Some(28)
+        && matches!(hw_rev, "5" | "rev5")
+    {
+        if let Some(port) = ssh_port {
+            notes.push(format!(
+                "Обнаружен SSH на порту {port}. Для полной установки с экраном, биометрией и микрофоном mic_tee переключитесь на подключение по SSH (root). Через ADB (UID 2000) доступен режим превью без root."
+            ));
+        } else {
+            notes.push(
+                "Режим превью без root (ADB shell UID 2000): файлы установятся в /data/local/tmp/yj-rev5/ для запуска через max-rev5.sh."
+                    .into(),
+            );
+        }
+        return AndroidClassification {
+            mode: "max-rev5",
+            userland: "android-arm64",
+            mic_ready: false,
+            notes,
+            problems,
+        };
+    }
+    let mut msg = "На Android-колонке нужен root-доступ (по ADB или SSH на порту 2222)".to_string();
+    if let Some(port) = ssh_port {
+        msg.push_str(&format!(". Обнаружен открытый порт SSH {port} — попробуйте подключиться через SSH (root)"));
+    }
+    problems.push(msg);
+    AndroidClassification {
+        mode: "",
+        userland: "",
+        mic_ready: false,
+        notes,
+        problems,
+    }
+}
+
 async fn check(State(app): State<App>, input: Result<Json<Address>, JsonRejection>) -> Response {
     let Ok(Json(input)) = input else {
         return bad(INVALID_ADB_ADDRESS);
     };
-    match app.inspect(input.adb_address).await {
+    let conn = match input.to_conn() {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
+    match app.inspect_conn(&conn).await {
         Ok(s) => reply(StatusCode::OK, json!(s)),
         Err(e) => bad(e),
     }
@@ -761,25 +1447,79 @@ async fn check(State(app): State<App>, input: Result<Json<Address>, JsonRejectio
 async fn job(State(app): State<App>) -> Response {
     reply(StatusCode::OK, json!(*app.job.lock().unwrap()))
 }
-async fn install(State(app): State<App>, Json(input): Json<Install>) -> Response {
+async fn install(State(app): State<App>, input: Result<Json<Install>, JsonRejection>) -> Response {
+    let Ok(Json(input)) = input else {
+        return bad(INVALID_ADB_ADDRESS);
+    };
+    if let Err(e) = input.to_conn() {
+        return bad(e);
+    }
     let work = app.clone();
     app.start(async move { install_on(&work, input).await })
 }
-async fn uninstall(State(app): State<App>, Json(input): Json<Address>) -> Response {
+async fn uninstall(State(app): State<App>, input: Result<Json<Address>, JsonRejection>) -> Response {
+    let Ok(Json(input)) = input else {
+        return bad(INVALID_ADB_ADDRESS);
+    };
+    let conn = match input.to_conn() {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
     let work = app.clone();
     app.start(async move {
-        let speaker = work.inspect(input.adb_address).await?;
+        let speaker = work.inspect_conn(&conn).await?;
+        if speaker.android {
+            if speaker.installed.is_empty() && speaker.android_mode != "max-rev5" {
+                return Err("Джарвис на колонке не найден".into());
+            }
+            if speaker.root {
+                work.log("Останавливаю YaJarvis и снимаю перехват микрофона…");
+                let script = r#"set -eu
+d=/data/local/jarvis
+if [ -x "$d/stop-max.sh" ]; then
+    sh "$d/stop-max.sh" --full || true
+else
+    for name in jarvisd dns-stub; do
+        for p in $(pidof "$name" 2>/dev/null || true); do kill "$p" 2>/dev/null || true; done
+    done
+    [ -x "$d/max-mic.sh" ] && sh "$d/max-mic.sh" off || true
+fi
+rm -rf "$d"
+echo gone"#;
+                work.conn_shell(&conn, script, speaker.su_bin.as_deref()).await?;
+                work.log("Готово. YaJarvis удалён с колонки без перезагрузки");
+                return Ok(String::new());
+            }
+            if speaker.android_mode == "max-rev5" {
+                work.log("Удаляю папку превью /data/local/tmp/yj-rev5…");
+                let script = r#"set -eu
+for name in vqe-bridge jarvisd; do
+    for p in $(pidof "$name" 2>/dev/null || true); do kill "$p" 2>/dev/null || true; done
+done
+rm -rf /data/local/tmp/yj-rev5
+echo gone"#;
+                work.conn_shell(&conn, script, None).await?;
+                work.log("Готово. Папка превью удалена");
+                return Ok(String::new());
+            }
+            return Err("Недостаточно прав для удаления на этой Android-колонке".into());
+        }
+        let target = conn.addr;
         if !speaker.root || speaker.installed.is_empty() {
             return Err("Джарвис на колонке не найден".into());
         }
-        let before = work.shell(input.adb_address, UNINSTALL_PROBE).await?;
-        work.shell(input.adb_address, UNINSTALL_RUN).await?;
+        let before = work.conn_shell(&conn, UNINSTALL_PROBE, None).await?;
+        work.conn_shell(&conn, UNINSTALL_RUN, None).await?;
         // Раньше «удалено» показывалось сразу после запуска, даже если удаление не началось.
         for _ in 0..25 {
             tokio::time::sleep(Duration::from_secs(3)).await;
-            let _ = work.adb(&["connect", &input.adb_address.to_string()], 5).await;
-            let probe = work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await;
-            match uninstall_step(&before, probe.as_deref().ok()) {
+            let _ = work.conn_connect(&conn).await;
+            let probe = if conn.is_ssh() {
+                work.conn_shell(&conn, UNINSTALL_PROBE, None).await.ok()
+            } else {
+                work.shell_timeout(target, UNINSTALL_PROBE, 8).await.ok()
+            };
+            match uninstall_step(&before, probe.as_deref()) {
                 Uninstall::Wait => {}
                 Uninstall::Done => return Ok(String::new()),
                 Uninstall::Failed => return Err("Колонка перезагрузилась, но Джарвис остался. Попробуйте ещё раз".into()),
@@ -787,10 +1527,10 @@ async fn uninstall(State(app): State<App>, Json(input): Json<Address>) -> Respon
         }
         // Сетевой ADB после удаления может не подняться: файлы стираются до перезагрузки, поэтому
         // пропавшая связь — ожидаемый конец, а ответ «всё на месте» — нет.
-        match work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await {
+        match work.conn_shell(&conn, UNINSTALL_PROBE, None).await {
             Ok(_) => Err("Удаление не завершилось: Джарвис всё ещё на колонке. Перезагрузите её и попробуйте ещё раз".into()),
             Err(_) => {
-                work.log("Колонка ушла в перезагрузку и пока не отвечает по ADB. Проверить удаление не удалось.");
+                work.log("Колонка ушла в перезагрузку и пока не отвечает. Проверить удаление не удалось.");
                 Ok(String::new())
             }
         }
@@ -871,12 +1611,16 @@ async fn restore(
     let Ok(Json(input)) = input else {
         return bad(INVALID_ADB_ADDRESS);
     };
+    let conn = match input.to_conn() {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
     let backup = match get_staged_backup(&app, &input.backup_id) {
         Ok(b) => b,
         Err(error) => return bad(error),
     };
     let work = app.clone();
-    app.start(async move { restore_on(&work, input.adb_address, backup).await })
+    app.start(async move { restore_on(&work, &conn, backup).await })
 }
 
 async fn reboot(
@@ -886,13 +1630,17 @@ async fn reboot(
     let Ok(Json(input)) = input else {
         return bad(INVALID_ADB_ADDRESS);
     };
-    let ip = input.adb_address.ip();
+    let conn = match input.to_conn() {
+        Ok(c) => c,
+        Err(e) => return bad(e),
+    };
+    let ip = conn.addr.ip();
     if !ip.is_private() {
         return bad("Нужен IP вашей колонки в домашней сети");
     }
     let (mut old_boot_id, existing_url) = {
         let job = app.job.lock().unwrap();
-        let same_host = job.adb_address.starts_with(&format!("{ip}:"));
+        let same_host = job.adb_address.contains(&format!("{ip}:"));
         (
             (same_host && !job.boot_id.is_empty()).then(|| job.boot_id.clone()),
             (same_host && !job.url.is_empty()).then(|| job.url.clone()),
@@ -912,21 +1660,16 @@ async fn reboot(
     {
         old_boot_id = Some(id.to_string());
     }
-    if let Err(error) = app.adb(&["connect", &input.adb_address.to_string()], 10).await {
+    if let Err(error) = app.conn_connect(&conn).await {
         return bad(error);
     }
-    match app
-        .shell(
-            input.adb_address,
-            "start-stop-daemon -S -b -x /bin/sh -- -c 'sync; sleep 1; reboot'",
-        )
-        .await
-    {
+    let reboot_sh = "if [ -x /system/bin/reboot ]; then setsid sh -c 'sync; sleep 1; /system/bin/reboot' </dev/null >/dev/null 2>&1 & else start-stop-daemon -S -b -x /bin/sh -- -c 'sync; sleep 1; reboot'; fi";
+    match app.conn_shell(&conn, reboot_sh, None).await {
         Ok(_) => {
             if !app.skip_panel_check {
                 let start_watch = {
                     let mut job = app.job.lock().unwrap();
-                    if !job.busy && job.adb_address.starts_with(&format!("{ip}:")) {
+                    if !job.busy && job.adb_address.contains(&format!("{ip}:")) {
                         job.reboot_state = "waiting".into();
                         true
                     } else {
@@ -1126,7 +1869,19 @@ fn spare_release(url: &str, code: u16) -> Option<String> {
 }
 
 async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
-    let name = format!("station-{arch}.zip");
+    payload_by_name(app, &format!("station-{arch}.zip")).await
+}
+
+async fn payload_for(app: &Setup, sp: &Speaker) -> Result<Vec<u8>, String> {
+    if sp.android {
+        payload_by_name(app, ANDROID_PAYLOAD).await
+    } else {
+        payload(app, &sp.arch).await
+    }
+}
+
+async fn payload_by_name(app: &Setup, name: &str) -> Result<Vec<u8>, String> {
+    let name = name.to_string();
     let (dir, explicit) = payload_dir();
     if let Some(dir) = dir {
         let local_name = name.clone();
@@ -1204,9 +1959,28 @@ mod address_tests {
             let expected = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), expected_port);
             let address: Address = serde_json::from_value(json!({"ip": input})).unwrap();
             let install: Install = serde_json::from_value(json!({"ip": input})).unwrap();
-            assert_eq!(address.adb_address, expected);
-            assert_eq!(install.adb_address, expected);
+            assert_eq!(address.to_conn().unwrap(), ConnTarget::adb(expected));
+            assert_eq!(install.to_conn().unwrap(), ConnTarget::adb(expected));
         }
+        let ssh_url = parse_target_str("ssh://root@192.168.1.50:2222", "", "", "", "").unwrap();
+        assert_eq!(
+            ssh_url,
+            ConnTarget {
+                addr: SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), 2222),
+                transport: Transport::Ssh {
+                    user: "root".into(),
+                    key_path: String::new(),
+                    password: String::new(),
+                },
+            }
+        );
+        let ssh_default_port = parse_target_str("ssh://192.168.1.50", "", "", "", "").unwrap();
+        assert_eq!(ssh_default_port.addr.port(), DEFAULT_SSH_PORT);
+        assert!(ssh_default_port.is_ssh());
+        let ssh_explicit =
+            parse_target_str("192.168.1.50", "ssh", "admin", "/tmp/k", "pw").unwrap();
+        assert_eq!(ssh_explicit.addr.port(), DEFAULT_SSH_PORT);
+        assert_eq!(ssh_explicit.display(), "ssh://admin@192.168.1.50:2222");
     }
 
     #[test]
@@ -1279,9 +2053,13 @@ mod address_tests {
             "192.168.1.50:not-a-port",
             "speaker.local:5556",
             "[::1]:5556",
+            "ssh://bad user@192.168.1.50:2222",
+            "ssh://192.168.1.50:0",
         ] {
-            assert!(serde_json::from_value::<Address>(json!({"ip": input})).is_err());
-            assert!(serde_json::from_value::<Install>(json!({"ip": input})).is_err());
+            let addr: Address = serde_json::from_value(json!({"ip": input})).unwrap();
+            let inst: Install = serde_json::from_value(json!({"ip": input})).unwrap();
+            assert!(addr.to_conn().is_err(), "{input}");
+            assert!(inst.to_conn().is_err(), "{input}");
         }
     }
 
@@ -1445,32 +2223,293 @@ fn unpack(bytes: Vec<u8>, dir: &Path) -> Result<BTreeMap<String, String>, String
     Ok(sums)
 }
 
+fn android_package_entries<R: Read + Seek>(
+    reader: R,
+    mut visit: impl FnMut(&'static str, zip::read::ZipFile<'_, R>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+    for name in ANDROID_REQUIRED.iter().copied().chain(ANDROID_OPTIONAL.iter().copied()) {
+        let entry = match zip.by_name(name) {
+            Ok(e) => e,
+            Err(zip::result::ZipError::FileNotFound) if ANDROID_OPTIONAL.contains(&name) => continue,
+            Err(_) => return Err(format!("В Android-пакете отсутствует {name}")),
+        };
+        if !entry.is_file() || entry.is_symlink() || entry.size() > jarvis_station::MAX_BINARY {
+            return Err(format!("Некорректный файл {name}"));
+        }
+        visit(name, entry)?;
+    }
+    Ok(())
+}
+
+fn android_package_sizes<R: Read + Seek>(reader: R) -> Result<BTreeMap<&'static str, u64>, String> {
+    let mut sizes = BTreeMap::new();
+    android_package_entries(reader, |name, entry| {
+        sizes.insert(name, entry.size());
+        Ok(())
+    })?;
+    Ok(sizes)
+}
+
+fn unpack_android(bytes: Vec<u8>, dir: &Path) -> Result<BTreeMap<String, String>, String> {
+    let mut sums = BTreeMap::new();
+    android_package_entries(Cursor::new(bytes), |name, mut entry| {
+        let mut data = Vec::new();
+        entry
+            .by_ref()
+            .take(jarvis_station::MAX_BINARY + 1)
+            .read_to_end(&mut data)
+            .map_err(|e| e.to_string())?;
+        if data.len() as u64 > jarvis_station::MAX_BINARY {
+            return Err(format!("Слишком большой файл {name}"));
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, &data).map_err(|e| e.to_string())?;
+        sums.insert(name.to_string(), format!("{:x}", Sha256::digest(&data)));
+        Ok(())
+    })?;
+    Ok(sums)
+}
+
+fn android_files_for_mode(mode: &str, has_aaudio: bool) -> Vec<&'static str> {
+    match mode {
+        "max-root" => vec![
+            "jarvisd",
+            "wake.bin",
+            "oww.bin",
+            "wake_oww.bin",
+            "aaudio-sink",
+            "mini1-pcm",
+            "dns-stub",
+            "libyandexvqe.so",
+            "max-mic.sh",
+            "start-max.sh",
+            "stop-max.sh",
+        ],
+        "station1-root" => vec![
+            "jarvisd",
+            "wake.bin",
+            "oww.bin",
+            "wake_oww.bin",
+            "dns-stub",
+            "spotcmd",
+        ],
+        "max-rev5" => vec![
+            "jarvisd",
+            "wake.bin",
+            "oww.bin",
+            "wake_oww.bin",
+            "aaudio-sink",
+            "mini1-pcm",
+            "vqe-bridge",
+            "max-rev5.sh",
+        ],
+        _ => {
+            let mut list = vec!["jarvisd", "wake.bin", "oww.bin", "wake_oww.bin", "dns-stub"];
+            if has_aaudio {
+                list.extend(["aaudio-sink", "mini1-pcm"]);
+            }
+            list
+        }
+    }
+}
+
+fn android_install_script(
+    stage: &str,
+    mode: &str,
+    mic_on: bool,
+    has_aaudio: bool,
+    has_backup: bool,
+    apply_seed: bool,
+) -> String {
+    if mode == "max-rev5" {
+        let seed_block = if apply_seed {
+            "cp -f \"$s/seed.json\" \"$d/seed.json\"\nchmod 600 \"$d/seed.json\""
+        } else {
+            ""
+        };
+        return format!(
+            r#"set -eu
+umask 077
+d={ANDROID_REV5_DIR}; s={stage}
+mkdir -p "$d"
+for f in jarvisd vqe-bridge aaudio-sink mini1-pcm max-rev5.sh; do
+    cp -f "$s/$f" "$d/$f.new"
+    chmod 700 "$d/$f.new"
+    mv -f "$d/$f.new" "$d/$f"
+done
+for m in wake.bin oww.bin wake_oww.bin; do
+    if [ -f "$s/$m" ] && [ ! -e "$d/$m" ]; then
+        cp -f "$s/$m" "$d/$m"
+        chmod 600 "$d/$m"
+    fi
+done
+{seed_block}
+rm -f "$s/seed.json"
+sh "$d/max-rev5.sh" --check"#
+        );
+    }
+    let backup_block = if has_backup {
+        r#"if [ -d "$s/backup" ]; then
+    cp -rf "$s/backup/." "$data/"
+    chmod 600 "$data/settings.json" "$data/plugins.json" "$data/restore-plugins.json" 2>/dev/null || true
+    chmod 600 "$data"/plugins-data/*.json "$data"/plugins/*/data.json 2>/dev/null || true
+fi"#
+    } else {
+        ""
+    };
+    let seed_block = if apply_seed {
+        "cp -f \"$s/seed.json\" \"$data/seed.json\"\nchmod 600 \"$data/seed.json\""
+    } else {
+        ""
+    };
+    let audio_block = if mode == "max-root" || has_aaudio {
+        r#"for f in aaudio-sink mini1-pcm; do
+    if [ -f "$s/$f" ]; then
+        cp -f "$s/$f" "$d/$f.new"
+        chmod 755 "$d/$f.new"
+        mv -f "$d/$f.new" "$d/$f"
+        cp -f "$d/$f" "$data/$f.new"
+        chmod 755 "$data/$f.new"
+        mv -f "$data/$f.new" "$data/$f"
+    fi
+done"#
+    } else {
+        ""
+    };
+    let max_block = if mode == "max-root" {
+        r#"cp -f "$s/libyandexvqe.so" "$d/libyandexvqe.so.new"
+chmod 644 "$d/libyandexvqe.so.new"
+mv -f "$d/libyandexvqe.so.new" "$d/libyandexvqe.so"
+for f in max-mic.sh start-max.sh stop-max.sh; do
+    cp -f "$s/$f" "$d/$f.new"
+    chmod 755 "$d/$f.new"
+    mv -f "$d/$f.new" "$d/$f"
+done"#
+    } else {
+        ""
+    };
+    let spotcmd_block = if mode == "station1-root" {
+        r#"if [ -f "$s/spotcmd" ]; then
+    cp -f "$s/spotcmd" "$data/spotcmd.new"
+    chmod 755 "$data/spotcmd.new"
+    mv -f "$data/spotcmd.new" "$data/spotcmd"
+fi"#
+    } else {
+        ""
+    };
+    let mic_block = if mode == "max-root" && mic_on {
+        "sh \"$d/max-mic.sh\" on"
+    } else {
+        ""
+    };
+    format!(
+        r#"set -eu
+d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
+mkdir -p "$data" /tmp/jarvisd
+chmod 755 /tmp/jarvisd
+if [ -f "$d/jarvisd" ]; then
+    cp -f "$d/jarvisd" "$d/jarvisd.prev"
+fi
+cp -f "$s/jarvisd" "$d/jarvisd.new"
+chmod 755 "$d/jarvisd.new"
+mv -f "$d/jarvisd.new" "$d/jarvisd"
+cp -f "$s/dns-stub" "$d/dns-stub.new"
+chmod 755 "$d/dns-stub.new"
+mv -f "$d/dns-stub.new" "$d/dns-stub"
+for m in wake.bin oww.bin wake_oww.bin; do
+    if [ -f "$s/$m" ] && [ ! -e "$data/$m" ]; then
+        cp -f "$s/$m" "$data/$m"
+        chmod 644 "$data/$m"
+    fi
+done
+{audio_block}
+{max_block}
+{spotcmd_block}
+{backup_block}
+{seed_block}
+rm -f "$s/seed.json"
+if ! pidof dns-stub >/dev/null 2>&1; then
+    dns1=$(getprop net.dns1 2>/dev/null || true)
+    case "$dns1" in ''|*[!0-9.]*) dns1="" ;; *.*.*.*) ;; *) dns1="" ;; esac
+    if [ -z "$dns1" ]; then
+        dns1=$(ip route show default 2>/dev/null | awk '{{for (i=1;i<=NF;i++) if ($i=="via") {{print $(i+1); exit}}}}' || true)
+    fi
+    case "$dns1" in ''|*[!0-9.]*) dns1="1.1.1.1" ;; *.*.*.*) ;; *) dns1="1.1.1.1" ;; esac
+    if [ "$dns1" = "1.1.1.1" ]; then dns2="8.8.8.8"; else dns2="1.1.1.1"; fi
+    setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
+    sleep 1
+fi
+{mic_block}
+old=$(pidof jarvisd 2>/dev/null || true)
+if [ -n "$old" ]; then
+    for p in $old; do kill "$p" 2>/dev/null || true; done
+    i=0
+    while [ "$i" -lt 25 ]; do
+        pidof jarvisd >/dev/null 2>&1 || break
+        i=$((i + 1))
+        sleep 0.2
+    done
+    rem=$(pidof jarvisd 2>/dev/null || true)
+    if [ -n "$rem" ]; then
+        for p in $rem; do kill -9 "$p" 2>/dev/null || true; done
+        sleep 0.5
+    fi
+fi
+setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &
+sync"#
+    )
+}
+
 async fn install_on(app: &Setup, input: Install) -> Result<String, String> {
-    let target = input.adb_address;
+    let conn = input.to_conn()?;
     let backup = if input.backup_id.is_empty() {
         None
     } else {
         Some(get_staged_backup(app, &input.backup_id)?)
     };
     app.log("Подключаюсь к выбранной колонке…");
-    let mut sp = app.inspect(target).await?;
+    let mut sp = app.inspect_conn(&conn).await?;
     if !sp.problems.is_empty() {
         return Err(sp.problems.join(". "));
     }
-    if backup.is_none()
-        && (sp.installed.is_empty() || !input.password.is_empty())
-        && !(6..=72).contains(&input.password.len())
-    {
+    let rev5_preview = sp.android && sp.android_mode == "max-rev5";
+    if !rev5_preview {
+        if backup.is_none()
+            && (sp.installed.is_empty() || !input.password.is_empty())
+            && !(6..=72).contains(&input.password.len())
+        {
+            return Err("Пароль панели должен содержать от 6 до 72 байт".into());
+        }
+        if backup.is_some()
+            && !input.password.is_empty()
+            && !(6..=72).contains(&input.password.len())
+        {
+            return Err("Пароль панели должен содержать от 6 до 72 байт".into());
+        }
+    } else if !input.password.is_empty() && !(6..=72).contains(&input.password.len()) {
         return Err("Пароль панели должен содержать от 6 до 72 байт".into());
     }
-    if backup.is_some()
-        && !input.password.is_empty()
-        && !(6..=72).contains(&input.password.len())
-    {
-        return Err("Пароль панели должен содержать от 6 до 72 байт".into());
+    if sp.android {
+        app.log(&format!("Обнаружена Android-колонка ({}, режим {})", sp.arch, sp.android_mode));
+        let bytes = payload_for(app, &sp).await?;
+        let files = android_package_sizes(Cursor::new(&bytes))?;
+        sp.check_space(&files)?;
+        if let Some(need) = sp.need_mb {
+            app.log(&format!("Проверено место на колонке. Пакету нужно до {need} МиБ"));
+        }
+        let temp = Scratch::new()?;
+        let sums = unpack_android(bytes, &temp.0)?;
+        let stage = format!("{ANDROID_STAGE}-{}", token()?);
+        app.conn_shell(&conn, &format!("umask 077; mkdir -p {stage}"), sp.su_bin.as_deref())
+            .await?;
+        let result = stage_install_android(app, &conn, input, &sp, &stage, &temp.0, &sums, backup.as_ref()).await;
+        let _ = app.conn_shell(&conn, &format!("rm -rf {stage}"), sp.su_bin.as_deref()).await;
+        return result;
     }
+    let target = conn.addr;
     app.log(&format!("Определена архитектура колонки: {}", sp.arch));
-    let bytes = payload(app, &sp.arch).await?;
+    let bytes = payload_for(app, &sp).await?;
     let files = package_sizes(Cursor::new(&bytes))?;
     sp.check_space(&files)?;
     if let Some(need) = sp.need_mb {
@@ -1485,8 +2524,178 @@ async fn install_on(app: &Setup, input: Install) -> Result<String, String> {
     result
 }
 
+async fn run_script_conn(
+    app: &Setup,
+    conn: &ConnTarget,
+    su_bin: Option<&str>,
+    stage: &str,
+    temp: &Path,
+    name: &str,
+    script: &str,
+) -> Result<String, String> {
+    let unix = normalize_sh_script(script);
+    let local = temp.join(name);
+    jarvis_station::atomic(&local, unix.as_bytes()).map_err(|e| e.to_string())?;
+    let remote = format!("{stage}/{name}");
+    app.conn_push(conn, &local, &remote).await?;
+    let cmd = script_exec_command(stage, name);
+    app.conn_shell(conn, &cmd, su_bin).await
+}
+
+async fn stage_install_android(
+    app: &Setup,
+    conn: &ConnTarget,
+    input: Install,
+    sp: &Speaker,
+    stage: &str,
+    temp: &Path,
+    sums: &BTreeMap<String, String>,
+    backup: Option<&StagedBackup>,
+) -> Result<String, String> {
+    let wanted = android_files_for_mode(&sp.android_mode, sp.has_aaudio);
+    for name in wanted {
+        let Some(digest) = sums.get(name) else {
+            continue;
+        };
+        app.log(&format!("Копирую {name}"));
+        app.conn_push(conn, &temp.join(name), &format!("{stage}/{name}"))
+            .await?;
+        let actual = app
+            .conn_shell(conn, &format!("sha256sum {stage}/{name}"), sp.su_bin.as_deref())
+            .await?;
+        if actual.split_whitespace().next() != Some(digest.as_str()) {
+            return Err(format!("Файл {name} повреждён при передаче"));
+        }
+    }
+    app.conn_shell(conn, &format!("chmod 755 {stage}/jarvisd"), sp.su_bin.as_deref())
+        .await?;
+    let image = app
+        .conn_shell(conn, &format!("{stage}/jarvisd core-info"), sp.su_bin.as_deref())
+        .await?;
+    let image: jarvis_station::Image =
+        serde_json::from_str(&image).map_err(|_| "Колонка не запускает Rust-сборку")?;
+    if image.format != jarvis_station::IDENTITY || image.arch != "arm64" {
+        return Err("Архитектура сборки не совпадает".into());
+    }
+    let apply_seed = !input.password.is_empty() || !input.timezone.is_empty() || (sp.installed.is_empty() && sp.android_mode != "max-rev5");
+    if apply_seed {
+        let password_hash = if input.password.is_empty() {
+            String::new()
+        } else {
+            bcrypt::hash(input.password, 10).map_err(|e| e.to_string())?
+        };
+        let seed = temp.join("seed.json");
+        jarvis_station::atomic(
+            &seed,
+            json!({"password_hash": password_hash, "timezone": input.timezone})
+                .to_string()
+                .as_bytes(),
+        )
+        .map_err(|e| e.to_string())?;
+        app.conn_push(conn, &seed, &format!("{stage}/seed.json")).await?;
+        app.conn_shell(conn, &format!("chmod 600 {stage}/seed.json"), sp.su_bin.as_deref())
+            .await?;
+    }
+    if let Some(backup) = backup
+        && sp.android_mode != "max-rev5"
+    {
+        stage_backup_files_conn(
+            app,
+            conn,
+            sp.su_bin.as_deref(),
+            "/data/local/jarvis/data",
+            stage,
+            temp,
+            backup,
+        )
+        .await?;
+    }
+    let mic_on = sp.android_mode == "max-root" && sp.android_mic_ready && !input.android_no_mic;
+    app.log(if sp.android_mode == "max-rev5" {
+        "Размещаю превью-сборку в /data/local/tmp/yj-rev5…"
+    } else {
+        "Устанавливаю и запускаю YaJarvis на Android…"
+    });
+    let script = android_install_script(
+        stage,
+        &sp.android_mode,
+        mic_on,
+        sp.has_aaudio,
+        backup.is_some() && sp.android_mode != "max-rev5",
+        apply_seed,
+    );
+    let _out = run_script_conn(
+        app,
+        conn,
+        sp.su_bin.as_deref(),
+        stage,
+        temp,
+        "android-install.sh",
+        &script,
+    )
+    .await?;
+    if sp.android_mode == "max-rev5" {
+        app.job.lock().unwrap().warning = format!(
+            "Превью без root установлено в {ANDROID_REV5_DIR}. Чтобы открыть панель: adb forward tcp:18081 tcp:8081 и sh {ANDROID_REV5_DIR}/max-rev5.sh --panel (или --voice)."
+        );
+        app.log("Готово. Превью-файлы проверены на колонке");
+        return Ok(String::new());
+    }
+    let url = format!("http://{}:8080/", conn.addr.ip());
+    if app.skip_panel_check {
+        app.job.lock().unwrap().panel_check_skipped = true;
+        app.log("Готово. Проверка панели с компьютера пропущена");
+        return Ok(String::new());
+    }
+    app.log("Проверяю запуск панели…");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    for _ in 0..35 {
+        if let Ok(response) = client.get(format!("{url}healthz")).send().await
+            && let Ok(status) = response.json::<Value>().await
+            && status["ready"] == true
+            && status["version"] == image.version
+        {
+            if sp.android_mode == "max-root" && !mic_on {
+                app.job.lock().unwrap().warning =
+                    "Панель запущена без перехвата микрофона (режим --no-mic или неподдерживаемая сборка прошивки).".into();
+            }
+            app.log("Готово. Панель Джарвиса отвечает");
+            return Ok(url);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err("Панель YaJarvis на Android не ответила вовремя. Проверьте /data/local/jarvis/jarvisd.log".into())
+}
+
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn wrap_shell_v1(script: &str) -> String {
+    let unix = normalize_sh_script(script);
+    let body = unix.trim_end_matches('\n');
+    format!("(\n{body}\n)\nprintf '\\n__YJ_RC__=%s\\n' \"$?\"")
+}
+
+fn parse_shell_v1_output(raw: &str) -> Result<String, (i32, String)> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.lines().collect();
+    let Some(pos) = lines.iter().rposition(|l| l.starts_with("__YJ_RC__=")) else {
+        return Err((-1, normalized.trim().to_owned()));
+    };
+    let rc_str = lines[pos].strip_prefix("__YJ_RC__=").unwrap_or("").trim();
+    let rc: i32 = rc_str.parse().map_err(|_| (-1, normalized.trim().to_owned()))?;
+    lines.remove(pos);
+    let body = lines.join("\n").trim().to_owned();
+    if rc == 0 {
+        Ok(body)
+    } else {
+        Err((rc, body))
+    }
 }
 
 fn normalize_sh_script(script: &str) -> String {
@@ -1512,9 +2721,11 @@ async fn run_script(
     app.shell(target, &script_exec_command(stage, name)).await
 }
 
-async fn stage_backup_files(
+async fn stage_backup_files_conn(
     app: &Setup,
-    target: SocketAddrV4,
+    conn: &ConnTarget,
+    su_bin: Option<&str>,
+    remote_data_dir: &str,
     stage: &str,
     temp: &Path,
     backup: &StagedBackup,
@@ -1534,9 +2745,10 @@ async fn stage_backup_files(
         if let Some(parent) = local.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let data = prepare_restore_bytes(
+        let data = prepare_restore_bytes_conn(
             app,
-            target,
+            conn,
+            remote_data_dir,
             rel,
             data,
             backup.manifest.secrets_included,
@@ -1562,33 +2774,122 @@ async fn stage_backup_files(
     for dir in dirs {
         mkdir_script.push_str(&format!("mkdir -p {}\n", sh_quote(&dir)));
     }
-    run_script(app, target, stage, temp, "mkdir.sh", &mkdir_script).await?;
+    run_script_conn(app, conn, su_bin, stage, temp, "mkdir.sh", &mkdir_script).await?;
 
     for (remote, local) in files_to_push {
-        app.push(target, &local, &remote).await?;
+        app.conn_push(conn, &local, &remote).await?;
     }
     Ok(())
 }
 
 async fn restore_on(
     app: &Setup,
-    target: SocketAddrV4,
+    conn: &ConnTarget,
     backup: StagedBackup,
 ) -> Result<String, String> {
     app.log("Подключаюсь к выбранной колонке…");
-    let speaker = app.inspect(target).await?;
+    let speaker = app.inspect_conn(conn).await?;
     if !speaker.root {
-        return Err("На выбранной колонке нужны разрешённый ADB и root".into());
+        return Err("Для восстановления бэкапа нужен root-доступ".into());
     }
     if speaker.installed.is_empty() {
         return Err("Сначала установите Джарвиса на колонку".into());
     }
     let temp = Scratch::new()?;
+    if speaker.android {
+        let stage = format!("{ANDROID_STAGE}-{}", token()?);
+        app.conn_shell(conn, &format!("umask 077; mkdir -p {stage}"), speaker.su_bin.as_deref())
+            .await?;
+        let result = stage_restore_android(app, conn, speaker.su_bin.as_deref(), &stage, &temp.0, &backup).await;
+        let _ = app.conn_shell(conn, &format!("rm -rf {stage}"), speaker.su_bin.as_deref()).await;
+        return result;
+    }
     let stage = format!("{STAGE}-{}", token()?);
-    app.shell(target, &format!("umask 077; mkdir {stage}")).await?;
-    let result = stage_restore(app, target, &stage, &temp.0, &backup).await;
-    let _ = app.shell(target, &format!("rm -rf {stage}")).await;
+    app.shell(conn.addr, &format!("umask 077; mkdir {stage}")).await?;
+    let result = stage_restore(app, conn.addr, &stage, &temp.0, &backup).await;
+    let _ = app.shell(conn.addr, &format!("rm -rf {stage}")).await;
     result
+}
+
+async fn stage_restore_android(
+    app: &Setup,
+    conn: &ConnTarget,
+    su_bin: Option<&str>,
+    stage: &str,
+    temp: &Path,
+    backup: &StagedBackup,
+) -> Result<String, String> {
+    stage_backup_files_conn(app, conn, su_bin, "/data/local/jarvis/data", stage, temp, backup).await?;
+    app.log("Применяю данные на Android-колонке…");
+    let script = format!(
+        r#"set -eu
+d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
+old=$(pidof jarvisd 2>/dev/null || true)
+if [ -n "$old" ]; then
+    for p in $old; do kill "$p" 2>/dev/null || true; done
+    i=0
+    while [ "$i" -lt 25 ]; do
+        pidof jarvisd >/dev/null 2>&1 || break
+        i=$((i + 1))
+        sleep 0.2
+    done
+    rem=$(pidof jarvisd 2>/dev/null || true)
+    if [ -n "$rem" ]; then
+        for p in $rem; do kill -9 "$p" 2>/dev/null || true; done
+        sleep 0.5
+    fi
+fi
+cp -rf "$s/backup/." "$data/"
+chmod 600 "$data/settings.json" "$data/plugins.json" "$data/restore-plugins.json" 2>/dev/null || true
+chmod 600 "$data"/plugins-data/*.json "$data"/plugins/*/data.json 2>/dev/null || true
+sync
+setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &"#
+    );
+    run_script_conn(app, conn, su_bin, stage, temp, "restore-android.sh", &script).await?;
+    let url = format!("http://{}:8080/", conn.addr.ip());
+    if app.skip_panel_check {
+        app.job.lock().unwrap().panel_check_skipped = true;
+        app.log("Готово. Бэкап применён (проверка по HTTP пропущена)");
+        return Ok(String::new());
+    }
+    app.log("Проверяю запуск панели…");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .no_proxy()
+        .build()
+        .map_err(|e| e.to_string())?;
+    for _ in 0..25 {
+        if let Ok(response) = client.get(format!("{url}healthz")).send().await
+            && response
+                .json::<Value>()
+                .await
+                .is_ok_and(|status| status["ready"] == true)
+        {
+            app.log("Готово. Бэкап восстановлен");
+            return Ok(url);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    Err("Панель не ответила после восстановления бэкапа".into())
+}
+
+async fn stage_backup_files(
+    app: &Setup,
+    target: SocketAddrV4,
+    stage: &str,
+    temp: &Path,
+    backup: &StagedBackup,
+) -> Result<(), String> {
+    stage_backup_files_conn(
+        app,
+        &ConnTarget::adb(target),
+        None,
+        "/data/opt/jarvisd",
+        stage,
+        temp,
+        backup,
+    )
+    .await
 }
 
 fn is_sensitive_restore_json(rel: &str) -> bool {
@@ -1597,9 +2898,10 @@ fn is_sensitive_restore_json(rel: &str) -> bool {
         || (rel.starts_with("plugins/") && rel.ends_with(".json"))
 }
 
-async fn prepare_restore_bytes(
+async fn prepare_restore_bytes_conn(
     app: &Setup,
-    target: SocketAddrV4,
+    conn: &ConnTarget,
+    remote_data_dir: &str,
     rel: &str,
     data: &[u8],
     secrets_included: bool,
@@ -1622,7 +2924,7 @@ async fn prepare_restore_bytes(
         let _ = std::fs::create_dir_all(parent);
     }
     let local = if app
-        .pull(target, &format!("/data/opt/jarvisd/{rel}"), &old_local)
+        .conn_pull(conn, &format!("{remote_data_dir}/{rel}"), &old_local)
         .await
         .is_ok()
     {
@@ -1714,7 +3016,7 @@ async fn stage_install(
     sums: &BTreeMap<String, String>,
     backup: Option<&StagedBackup>,
 ) -> Result<String, String> {
-    let target = input.adb_address;
+    let target = input.to_conn()?.addr;
     let wanted_vqe = format!("jarvis-vqe-{}", sp.userland);
     let wanted_bio = format!("jarvis-bio-{}", sp.userland);
     for (name, digest) in sums {
@@ -2162,6 +3464,7 @@ fn parse_elf_userland(raw: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn detect_compat_problems(
     arch_raw: &str,
     arch: &str,
@@ -2408,5 +3711,122 @@ mod mic_and_script_tests {
         h_other.abort();
         h_old.abort();
         h_new.abort();
+    }
+
+    #[test]
+    fn classify_android_handles_max_station1_duomax_and_rev5() {
+        let max_known = classify_android(
+            "arm64",
+            0,
+            "max",
+            "yandexstation_2",
+            Some(28),
+            "5",
+            "5000000921",
+            false,
+            KNOWN_MAX_VQE_SHA256,
+            None,
+        );
+        assert_eq!(max_known.mode, "max-root");
+        assert!(max_known.mic_ready);
+        assert!(max_known.problems.is_empty());
+
+        let max_mounted = classify_android(
+            "arm64", 0, "max", "yandexstation_2", Some(28), "5", "5000000921", false, "mounted", None,
+        );
+        assert_eq!(max_mounted.mode, "max-root");
+        assert!(max_mounted.mic_ready);
+
+        let max_unknown_fw = classify_android(
+            "arm64", 0, "max", "yandexstation_2", Some(28), "5", "5000009999", false, "deadbeefcafe0000", None,
+        );
+        assert_eq!(max_unknown_fw.mode, "max-root");
+        assert!(!max_unknown_fw.mic_ready);
+        assert!(max_unknown_fw.problems.is_empty());
+        assert!(max_unknown_fw.notes.iter().any(|n| n.contains("deadbeefcafe")));
+
+        let st1 = classify_android(
+            "arm64", 0, "station1", "yandexstation", Some(23), "", "", true, "unreadable", None,
+        );
+        assert_eq!(st1.mode, "station1-root");
+        assert!(st1.problems.is_empty());
+
+        let duo = classify_android(
+            "arm64", 0, "duomax", "yandexstation_duo", Some(30), "", "", false, "unreadable", None,
+        );
+        assert_eq!(duo.mode, "duomax-root");
+        assert!(duo.problems.is_empty());
+
+        let rev5 = classify_android(
+            "arm64", 2000, "max", "yandexstation_2", Some(28), "5", "5000000921", false, "unreadable", Some(2222),
+        );
+        assert_eq!(rev5.mode, "max-rev5");
+        assert!(rev5.problems.is_empty());
+        assert!(rev5.notes.iter().any(|n| n.contains("2222")));
+
+        let bad_arch = classify_android(
+            "armv7", 0, "max", "yandexstation_2", Some(28), "5", "", false, "unreadable", None,
+        );
+        assert!(!bad_arch.problems.is_empty());
+    }
+
+    #[test]
+    fn android_install_script_never_modifies_system_or_autostart() {
+        let with_mic = android_install_script("/data/local/tmp/s", "max-root", true, true, false, true);
+        assert!(with_mic.contains("max-mic.sh\" on"));
+        assert!(with_mic.contains("/data/local/jarvis"));
+        assert!(with_mic.contains("dns-stub"));
+        assert!(with_mic.contains("seed.json"));
+        assert!(!with_mic.contains("remount,rw"));
+        assert!(!with_mic.contains("/etc/init.d"));
+        assert!(!with_mic.contains("iptables"));
+
+        let no_mic = android_install_script("/data/local/tmp/s", "max-root", false, true, false, false);
+        assert!(!no_mic.contains("max-mic.sh\" on"));
+        assert!(!no_mic.contains("$data/seed.json"));
+
+        let rev5 = android_install_script("/data/local/tmp/s", "max-rev5", false, true, false, false);
+        assert!(rev5.contains("/data/local/tmp/yj-rev5"));
+        assert!(rev5.contains("max-rev5.sh\" --check"));
+        assert!(!rev5.contains("max-mic.sh"));
+    }
+
+    #[test]
+    fn android_payload_unpacks_and_validates_required_entries() {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ANDROID_REQUIRED.iter().chain(["spotcmd"].iter()) {
+                zw.start_file(*name, opts).unwrap();
+                zw.write_all(name.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let sizes = android_package_sizes(Cursor::new(&buf)).unwrap();
+        assert!(sizes.contains_key("jarvisd"));
+        assert!(sizes.contains_key("libyandexvqe.so"));
+        assert!(sizes.contains_key("spotcmd"));
+        let scratch = Scratch::new().unwrap();
+        let sums = unpack_android(buf, &scratch.0).unwrap();
+        assert_eq!(sums.len(), ANDROID_REQUIRED.len() + 1);
+    }
+
+    #[test]
+    fn shell_v1_wrapper_parses_exit_code_and_crlf() {
+        let wrapped = wrap_shell_v1("echo ok\r\nexit 0\r\n");
+        assert!(wrapped.starts_with("(\necho ok\nexit 0\n)"));
+        assert!(wrapped.contains("__YJ_RC__="));
+        assert_eq!(parse_shell_v1_output("2000\r\n\r\n__YJ_RC__=0\r\n"), Ok("2000".into()));
+        assert_eq!(parse_shell_v1_output("\r\n__YJ_RC__=0\r\n"), Ok(String::new()));
+        assert_eq!(
+            parse_shell_v1_output("boom\r\n\r\n__YJ_RC__=1\r\n"),
+            Err((1, "boom".into()))
+        );
+        assert_eq!(
+            parse_shell_v1_output("partial output without marker"),
+            Err((-1, "partial output without marker".into()))
+        );
     }
 }

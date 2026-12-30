@@ -12,14 +12,14 @@ fn parse_args(args: &[String]) -> Result<installer::CliMode, String> {
             "--check" => {
                 let next = args
                     .get(i + 1)
-                    .ok_or_else(|| "Укажите адрес колонки после --check, например --check 192.168.1.50".to_string())?;
+                    .ok_or_else(|| "Укажите адрес колонки после --check, например --check 192.168.1.50 или --check ssh://root@192.168.1.50:2222".to_string())?;
                 check_addr = Some(next.clone());
                 i += 1;
             }
             arg if arg.starts_with("--check=") => {
                 let val = arg.trim_start_matches("--check=").trim();
                 if val.is_empty() {
-                    return Err("Укажите адрес колонки после --check=, например --check=192.168.1.50".into());
+                    return Err("Укажите адрес колонки после --check=, например --check=192.168.1.50 или --check=ssh://root@192.168.1.50:2222".into());
                 }
                 check_addr = Some(val.to_string());
             }
@@ -42,9 +42,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect::<Result<_, _>>()?;
     match parse_args(&args)? {
         installer::CliMode::Help => {
-            println!("Использование: jarvis-setup [--skip-panel-check] [--check <ip[:port]>] [--version]");
+            println!("Использование: jarvis-setup [--skip-panel-check] [--check <addr>] [--version]");
             println!("  --skip-panel-check     Пропустить HTTP-проверку панели с компьютера");
-            println!("  --check <ip[:port]>    Проверить колонку по ADB без запуска локального веб-сервера");
+            println!("  --check <addr>         Проверить колонку без веб-сервера (ip[:port] для ADB или ssh://[root@]ip[:port])");
             println!("  -V, --version          Показать версию установщика и выйти");
             Ok(())
         }

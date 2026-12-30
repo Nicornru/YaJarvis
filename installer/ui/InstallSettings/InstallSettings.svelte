@@ -57,8 +57,10 @@
       : baseTimeZones;
 
   let { api, upload, selectedSpeaker, onBack, onStarted } = $props();
-  let adbAddress = $derived($selectedSpeaker?.adb_address ?? $selectedSpeaker?.ip);
+  let conn = $derived($selectedSpeaker?._conn ?? { ip: $selectedSpeaker?.adb_address ?? $selectedSpeaker?.ip, transport: $selectedSpeaker?.transport || "adb" });
+  let adbAddress = $derived(conn.ip ?? $selectedSpeaker?.adb_address ?? $selectedSpeaker?.ip);
   let updating = $derived(Boolean($selectedSpeaker?.installed));
+  let rev5Preview = $derived($selectedSpeaker?.android && $selectedSpeaker?.android_mode === "max-rev5");
   let password = $state("");
   let confirmation = $state("");
   let timezone = $state("");
@@ -153,7 +155,7 @@
 
     error = "";
     tzAttention = false;
-    if (!updating && !backup && password.length < 6) {
+    if (!updating && !rev5Preview && !backup && password.length < 6) {
       error = "Придумайте пароль — минимум 6 символов";
       return;
     }
@@ -165,7 +167,7 @@
       error = "Пароли не совпадают";
       return;
     }
-    if (!updating && !backup && (!timezone || !tzTouched)) {
+    if (!updating && !rev5Preview && !backup && (!timezone || !tzTouched)) {
       tzAttention = true;
       error = "Сначала выберите ваш часовой пояс — иначе время, будильники и ночной режим на колонке будут сбиты";
       tzSelect?.focus();
@@ -181,7 +183,7 @@
     submitting = true;
     try {
       await api("POST", "/api/install", {
-        ip: adbAddress,
+        ...conn,
         password,
         timezone,
         backup_id: backup?.id ?? "",
@@ -209,7 +211,7 @@
         id="pw"
         type="password"
         autocomplete="new-password"
-        placeholder={backup ? "Из бэкапа (или новый)" : updating ? "Не менять" : "Пароль"}
+        placeholder={backup ? "Из бэкапа (или новый)" : updating ? "Не менять" : rev5Preview ? "Можно задать позже" : "Пароль"}
         bind:value={password}
         disabled={submitting}
       >
@@ -235,8 +237,8 @@
       onchange={onTimeZoneChange}
       disabled={submitting}
     >
-      {#if updating || backup}
-        <option id="tz-keep" value="">{backup ? "Оставить из бэкапа" : "Оставить как есть"}</option>
+      {#if updating || backup || rev5Preview}
+        <option id="tz-keep" value="">{backup ? "Оставить из бэкапа" : rev5Preview ? "Настроить позже в панели" : "Оставить как есть"}</option>
       {:else}
         <option value="" disabled>— Выберите ваш часовой пояс —</option>
       {/if}

@@ -4,6 +4,7 @@ use std::{
     env, fs,
     io::{self, Cursor, Read},
     path::{Path, PathBuf},
+    process::Stdio,
     time::Duration,
 };
 
@@ -15,12 +16,27 @@ const BINARIES: &[&str] = &["adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"];
 #[cfg(not(windows))]
 const BINARIES: &[&str] = &["adb"];
 
+async fn ensure_server(path: &Path) {
+    let mut cmd = tokio::process::Command::new(path);
+    cmd.arg("start-server")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+}
+
 pub async fn prepare() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("JARVIS_ADB").filter(|value| !value.is_empty()) {
-        return resolve_override(path.into());
+        let p = resolve_override(path.into())?;
+        ensure_server(&p).await;
+        return Ok(p);
     }
     for path in installed_candidates() {
         if is_supported_adb(&path).await {
+            ensure_server(&path).await;
             return Ok(path);
         }
     }
@@ -29,11 +45,14 @@ pub async fn prepare() -> Result<PathBuf, String> {
     if complete(&cache) {
         let cached = cache.join(ADB);
         if is_supported_adb(&cached).await {
+            ensure_server(&cached).await;
             return Ok(cached);
         }
         let _ = fs::remove_dir_all(&cache);
     }
-    download(&cache).await
+    let downloaded = download(&cache).await?;
+    ensure_server(&downloaded).await;
+    Ok(downloaded)
 }
 
 fn resolve_override(path: PathBuf) -> Result<PathBuf, String> {
@@ -70,15 +89,13 @@ fn version_supported(output: &str) -> bool {
 }
 
 async fn is_supported_adb(path: &Path) -> bool {
-    let Ok(Ok(output)) = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new(path)
-            .arg("version")
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    else {
+    let mut cmd = tokio::process::Command::new(path);
+    cmd.arg("version")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let Ok(Ok(output)) = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await else {
         return false;
     };
     if !output.status.success() {

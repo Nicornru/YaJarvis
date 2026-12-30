@@ -1,15 +1,33 @@
 <script>
   import styles from "./DeviceCheck.module.css";
 
-  let { api, upload, selectedSpeaker, onBack, onContinue, onRestored, onUninstalled } = $props();
+  let { api, upload, selectedSpeaker, onBack, onContinue, onSwitchSsh, onRestored, onUninstalled } = $props();
   let speaker = $derived($selectedSpeaker);
-  let adbAddress = $derived(speaker?.adb_address ?? speaker?.ip);
+  let conn = $derived(speaker?._conn ?? { ip: speaker?.adb_address ?? speaker?.ip, transport: speaker?.transport || "adb" });
+  let adbAddress = $derived(conn.ip ?? speaker?.adb_address ?? speaker?.ip);
   let problems = $derived(speaker?.problems ?? []);
   let uninstalling = $state(false);
   let restoring = $state(false);
   let restoreError = $state("");
 
   function checksFor(speaker) {
+    if (speaker.android) {
+      const modeLabel = speaker.android_mode || "не определён";
+      const micText = speaker.android_mode === "max-root"
+        ? (speaker.android_mic_ready ? "mic_tee готов" : "прошивка не в списке mic_tee")
+        : speaker.android_mode === "max-rev5"
+          ? "vqe-bridge (превью)"
+          : speaker.android_mode === "station1-root"
+            ? "maind / spotcmd (экспериментально)"
+            : "без перехвата (экспериментально)";
+      const micOk = speaker.android_mode === "max-root" ? Boolean(speaker.android_mic_ready) : Boolean(speaker.android_mode);
+      return [
+        [speaker.root || speaker.android_mode === "max-rev5", "Доступ", speaker.root ? "root" : speaker.android_mode === "max-rev5" ? "ADB shell (превью)" : "нужен root или SSH"],
+        [speaker.arch === "arm64", "Платформа Android", `Android ${speaker.android_release || "?"} (API ${speaker.android_sdk ?? "?"}) · ${modeLabel}`],
+        [micOk, "Микрофон", micText],
+        [speaker.space_ok !== false, "Место в /data", speaker.need_mb != null ? `нужно до ${speaker.need_mb} МиБ` : "проверим по пакету"],
+      ];
+    }
     const autostartAndAliceOk = !problems.some((problem) =>
       /launch\.json|init\.d|start-stop-daemon|aplay|профил/.test(problem),
     );
@@ -35,10 +53,12 @@
 
   function technicalDetails(speaker, adbAddress) {
     return [
-      ["Адрес ADB", adbAddress],
+      ["Адрес", adbAddress],
+      ["Подключение", (speaker.transport || "adb").toUpperCase()],
       ["Модель", speaker.model || "?"],
       ["Процессор", speaker.arch || "?"],
-      ["Алиса / микрофон", speaker.userland || "?"],
+      ["Платформа", speaker.android ? `Android ${speaker.android_release || "?"} (API ${speaker.android_sdk ?? "?"})` : "Linux (Buildroot)"],
+      ["Режим", speaker.android ? (speaker.android_mode || "—") : (speaker.userland || "?")],
       ["Root", speaker.root ? "есть" : "нет"],
       ["Память", speaker.ram_mb ? `${speaker.ram_mb} МБ` : "?"],
       ["Свободно места", speaker.free_mb ? `${speaker.free_mb} МБ` : "?"],
@@ -52,11 +72,14 @@
   }
 
   async function uninstall() {
-    if (uninstalling || restoring || !confirm("Удалить Джарвиса с колонки? Она перезагрузится, Алиса останется как была.")) return;
+    const msg = speaker?.android
+      ? "Удалить YaJarvis с Android-колонки и вернуть штатный микрофон? Перезагрузка не требуется."
+      : "Удалить Джарвиса с колонки? Она перезагрузится, Алиса останется как была.";
+    if (uninstalling || restoring || !confirm(msg)) return;
 
     uninstalling = true;
     try {
-      await api("POST", "/api/uninstall", { ip: adbAddress });
+      await api("POST", "/api/uninstall", conn);
       // Ждём, пока установщик проверит, что файлов на колонке больше нет.
       for (;;) {
         await new Promise((resolve) => setTimeout(resolve, 1000));
@@ -87,7 +110,7 @@
       if (!confirm(`Восстановить бэкап (версия ${info.app_version || "?"}, файлов: ${info.files}) на эту колонку? Текущие настройки будут заменены. ${keys}`)) {
         return;
       }
-      await api("POST", "/api/restore", { ip: adbAddress, backup_id: info.id });
+      await api("POST", "/api/restore", { ...conn, backup_id: info.id });
       onRestored();
     } catch (error) {
       restoreError = error.message;
@@ -155,6 +178,13 @@
       {#each speaker.notes ?? [] as note}
         <div class={styles.message}>{note}</div>
       {/each}
+      {#if speaker.android && !speaker.root && speaker.ssh_port && onSwitchSsh}
+        <div style="margin-top:10px;">
+          <button class="btn accent" type="button" onclick={() => onSwitchSsh(speaker.ip, speaker.ssh_port)}>
+            Переключиться на SSH (порт {speaker.ssh_port})
+          </button>
+        </div>
+      {/if}
     </div>
     <details class={styles.technicalDetails}>
       <summary>Технические сведения</summary>

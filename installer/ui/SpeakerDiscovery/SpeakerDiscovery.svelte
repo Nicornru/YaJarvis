@@ -1,12 +1,26 @@
 <script>
   import styles from "./SpeakerDiscovery.module.css";
 
-  let { api, onSelect } = $props();
+  let { api, sshHint, onSelect } = $props();
   let speakers = $state.raw([]);
   let scanStatus = $state("");
   let scanning = $state(false);
   let checking = $state(false);
+  let manualOpen = $state(false);
+  let transport = $state("adb");
   let address = $state("");
+  let sshUser = $state("root");
+  let sshKey = $state("");
+  let sshPassword = $state("");
+
+  $effect(() => {
+    const hint = $sshHint;
+    if (!hint) return;
+    manualOpen = true;
+    transport = "ssh";
+    address = `${hint.ip}:${hint.port || 2222}`;
+    if (!sshUser) sshUser = "root";
+  });
 
   async function scan() {
     scanning = true;
@@ -25,14 +39,30 @@
     }
   }
 
+  function attachConn(speaker, conn) {
+    return { ...speaker, _conn: conn };
+  }
+
   async function checkAddress(event) {
     event.preventDefault();
     if (checking) return;
 
+    const conn = transport === "ssh"
+      ? {
+          ip: address.trim(),
+          transport: "ssh",
+          ssh_user: sshUser.trim() || "root",
+          ssh_key: sshKey.trim(),
+          ssh_password: sshPassword,
+        }
+      : {
+          ip: address.trim(),
+          transport: "adb",
+        };
     checking = true;
     try {
-      const speaker = await api("POST", "/api/check", { ip: address.trim() });
-      onSelect(speaker);
+      const speaker = await api("POST", "/api/check", conn);
+      onSelect(attachConn(speaker, conn));
     } catch (error) {
       alert(error.message);
     } finally {
@@ -74,7 +104,7 @@
         type="button"
         class={[styles.speaker, speaker.problems?.length && styles.unavailable]}
         style:--i={index}
-        onclick={() => onSelect(speaker)}
+        onclick={() => onSelect(attachConn(speaker, { ip: speaker.adb_address ?? speaker.ip, transport: speaker.transport || "adb" }))}
         disabled={checking}
       >
         <span class={[styles.ring, speaker.installed && styles.installed]} aria-hidden="true"></span>
@@ -94,15 +124,54 @@
     {/each}
   </div>
 
-  <details class={styles.manual}>
-    <summary>Указать адрес ADB вручную</summary>
-    <form class={styles.addressForm} onsubmit={checkAddress}>
-      <input type="text" placeholder="192.168.1.50:5556" aria-label="Адрес ADB колонки" bind:value={address}>
-      <button class="btn" type="submit" disabled={checking}>Проверить</button>
+  <details class={styles.manual} bind:open={manualOpen}>
+    <summary>Указать адрес вручную (ADB или SSH для Android)</summary>
+    <div style="display:flex;gap:8px;margin-top:10px;">
+      <button
+        type="button"
+        class={["btn", transport === "adb" ? "accent" : "ghost"]}
+        onclick={() => (transport = "adb")}
+      >ADB</button>
+      <button
+        type="button"
+        class={["btn", transport === "ssh" ? "accent" : "ghost"]}
+        onclick={() => (transport = "ssh")}
+      >SSH (Android root)</button>
+    </div>
+    <form class={styles.addressForm} style="flex-direction:column;align-items:stretch;" onsubmit={checkAddress}>
+      <div style="display:flex;gap:8px;">
+        <input
+          type="text"
+          style="flex:1;"
+          placeholder={transport === "ssh" ? "192.168.1.50:2222" : "192.168.1.50:5556"}
+          aria-label="Адрес колонки"
+          bind:value={address}
+        >
+        <button class="btn" type="submit" disabled={checking}>Проверить</button>
+      </div>
+      {#if transport === "ssh"}
+        <div style="display:grid;grid-template-columns:1fr 2fr;gap:8px;margin-top:8px;">
+          <input type="text" placeholder="root" aria-label="Пользователь SSH" bind:value={sshUser}>
+          <input type="text" placeholder="Путь к ключу (необязательно)" aria-label="Путь к SSH-ключу" bind:value={sshKey}>
+        </div>
+        <input
+          type="password"
+          style="margin-top:8px;"
+          autocomplete="off"
+          placeholder="Пароль SSH (необязательно, если используется ключ)"
+          aria-label="Пароль SSH"
+          bind:value={sshPassword}
+        >
+      {/if}
     </form>
     <p class="hint">
-      IP есть в приложении «Дом с Алисой» → колонка → «Информация об устройстве».
-      Порт указывайте через двоеточие. По умолчанию используется 5555.
+      {#if transport === "ssh"}
+        Для рутованных Android-Станций с dropbear/SSH (обычно порт 2222). Если поле ключа пустое,
+        OpenSSH автоматически использует ключ из ~/.ssh/.
+      {:else}
+        IP есть в приложении «Дом с Алисой» → колонка → «Информация об устройстве».
+        Порт указывайте через двоеточие. По умолчанию используется 5555.
+      {/if}
     </p>
   </details>
   <a class={styles.helpLink} href="https://hackalice.me/" target="_blank" rel="noopener noreferrer">
