@@ -235,16 +235,22 @@
     }
   }
   async function saveNoAlice(value) {
-    if (value && !await ask("Выключить Алису? Таймеры, громкость и умный дом будут работать напрямую через Джарвис. Джарвис перезапустится, это займёт около 20 секунд.")) {
-      return;
+    const delayed = Boolean(state.standalone?.requires_reboot);
+    if (value) {
+      const question = delayed
+        ? "Включить режим без Алисы? Он применится после перезагрузки колонки."
+        : "Выключить Алису? Таймеры, громкость и умный дом будут работать напрямую через Джарвис. Джарвис перезапустится, это займёт около 20 секунд.";
+      if (!await ask(question)) return;
     }
     void enqueue("standalone_no_alice", async () => {
       const res = await api("POST", "/api/standalone/no-alice", { enabled: value });
       state = { ...state, settings: { ...settings, standalone_no_alice: value } };
       if (res?.reboot_required) {
         void refresh();
-        if (!signal.aborted) toast("Флаг переключён — перезагрузите колонку кнопкой ниже");
-      } else if (!signal.aborted) {
+        if (!signal.aborted) toast(delayed
+          ? (value ? "Режим без Алисы включится после перезагрузки" : "Алиса вернётся после перезагрузки")
+          : "Флаг переключён — перезагрузите колонку кнопкой ниже");
+      } else if (!signal.aborted && !delayed) {
         toast(value ? "Выключаю Алису — Джарвис перезапустится" : "Возвращаю Алису — Джарвис перезапустится");
       }
     });
@@ -395,7 +401,12 @@
   {#if state.standalone?.no_alice_supported !== false}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
-    "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
+    state.standalone?.requires_reboot
+      ? "На этой колонке режим применяется после перезагрузки: Алиса перестанет отвечать, а слова активации будет слушать Джарвис. При сбое загрузка сама вернётся в обычный режим."
+      : "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
+    {#if state.standalone?.quiet_failed}
+      <p class="muted">Прошлая попытка включить режим без Алисы не удалась — Алиса работает как обычно. {state.standalone.quiet_failed}</p>
+    {/if}
   {/if}
   {#if state.standalone?.reboot_required}
     <div class="f">

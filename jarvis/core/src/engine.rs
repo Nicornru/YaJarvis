@@ -2238,10 +2238,10 @@ impl Engine {
                     log::info!("слово активации: при запуске голосовая активация выключена");
                 }
                 // Проверка сокета на диске: раз в секунду, а не на каждый кадр.
-                let (mut standalone, mut standalone_at) = (crate::vqe_ctl::is_standalone_vqe(), Instant::now());
+                let (mut standalone, mut standalone_at) = (crate::vqe_ctl::standalone_active(), Instant::now());
                 for raw in rx {
                     if standalone_at.elapsed() >= Duration::from_secs(1) {
-                        (standalone, standalone_at) = (crate::vqe_ctl::is_standalone_vqe(), Instant::now());
+                        (standalone, standalone_at) = (crate::vqe_ctl::standalone_active(), Instant::now());
                     }
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement) = e.listener.take_reload(&e.data, &e.store, training_enabled) {
@@ -2483,7 +2483,7 @@ impl Engine {
                                 in_dialog,
                                 e.store.mic_gain_db(),
                                 quiet_music,
-                                multi.is_some() && crate::vqe_ctl::is_standalone_vqe(),
+                                multi.is_some() && crate::vqe_ctl::standalone_active(),
                             );
                             if !spot_pcm.is_empty() {
                                 // С имени, а не с открытия разговора: иначе модель запускалась бы дважды подряд.
@@ -3047,7 +3047,7 @@ impl Engine {
         if self.alarm_blocks_voice() || !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
             return;
         }
-        if !crate::vqe_ctl::is_standalone_vqe() {
+        if !crate::vqe_ctl::standalone_active() {
             return;
         }
         let (allowed, target_profile_id, active_id) = self.store.with(|s| {

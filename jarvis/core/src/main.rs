@@ -4,6 +4,8 @@
 
 mod alice;
 mod alice_music;
+#[cfg(target_os = "android")]
+mod android_compat;
 mod android_players;
 mod blocking;
 mod phrasespot;

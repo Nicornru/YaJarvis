@@ -158,7 +158,7 @@ impl Mic {
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
             let no_alice = !no_mic
                 && (std::path::Path::new("/data/opt/jarvisd/no-alice").exists()
-                    || crate::vqe_ctl::is_standalone_vqe());
+                    || crate::vqe_ctl::standalone_active());
             let maps = crate::alice::voice_daemon_maps();
             let model_id = crate::hardware::station_model().id;
             let has_hifi_dsp = std::path::Path::new("/dev/hifi4dsp0").exists();

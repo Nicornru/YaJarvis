@@ -2293,6 +2293,9 @@ fn android_files_for_mode(mode: &str, has_aaudio: bool) -> Vec<&'static str> {
             "wake_oww.bin",
             "dns-stub",
             "spotcmd",
+            "alice_mute.so",
+            "vqe_tap.so",
+            "jarvisd.sh",
         ],
         "max-rev5" => vec![
             "jarvisd",
@@ -2398,6 +2401,28 @@ fi"#
     } else {
         ""
     };
+    let quiet_block = if mode == "station1-root" {
+        r#"if [ -f "$s/alice_mute.so" ]; then
+    cp -f "$s/alice_mute.so" "$data/alice_mute.so.new"
+    chmod 644 "$data/alice_mute.so.new"
+    mv -f "$data/alice_mute.so.new" "$data/alice_mute.so"
+fi
+if [ -f "$s/vqe_tap.so" ]; then
+    cp -f "$s/vqe_tap.so" "$data/vqe_tap.so.new"
+    chmod 644 "$data/vqe_tap.so.new"
+    mv -f "$data/vqe_tap.so.new" "$data/vqe_tap.so"
+fi
+if [ -f "$s/jarvisd.sh" ]; then
+    cp -f "$s/jarvisd.sh" "$data/jarvisd.sh"
+    chmod 755 "$data/jarvisd.sh"
+    if [ ! -e "$data/jarvisd" ]; then ln -s "$d/jarvisd" "$data/jarvisd"; fi
+    if [ -f /data/dropbear/start.sh ] && ! grep -q "jarvisd.sh boot" /data/dropbear/start.sh; then
+        echo "sh $data/jarvisd.sh boot > /dev/null 2>&1 &" >> /data/dropbear/start.sh
+    fi
+fi"#
+    } else {
+        ""
+    };
     let mic_block = if mode == "max-root" && mic_on {
         "sh \"$d/max-mic.sh\" on"
     } else {
@@ -2426,6 +2451,7 @@ done
 {audio_block}
 {max_block}
 {spotcmd_block}
+{quiet_block}
 {backup_block}
 {seed_block}
 rm -f "$s/seed.json"
