@@ -29,6 +29,8 @@ if [ -x /system/bin/linker64 ] && [ -x /system/bin/busybox-smp ]; then
     cmp() { /system/bin/busybox-smp cmp "$@"; }
     # toybox pidof на Android 6 печатает все PID и возвращает 0 для любого имени.
     pidof() { /system/bin/busybox-smp pidof "$@"; }
+else
+    start_stop_daemon() { start-stop-daemon "$@"; }
 fi
 # Установка station1-root (Android): бинарники в /data/local/jarvis, данные и флаги — в data/ (ядро получает -data data/).
 if [ ! -x "$D/jarvisd" ] && [ -d /data/local/jarvis/data ] && [ -x /data/local/jarvis/jarvisd ]; then
