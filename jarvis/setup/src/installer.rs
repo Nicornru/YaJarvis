@@ -2471,22 +2471,27 @@ if ! pidof dns-stub >/dev/null 2>&1; then
     sleep 1
 fi
 {mic_block}
-old=$(pidof jarvisd 2>/dev/null || true)
-if [ -n "$old" ]; then
-    for p in $old; do kill "$p" 2>/dev/null || true; done
-    i=0
-    while [ "$i" -lt 25 ]; do
-        pidof jarvisd >/dev/null 2>&1 || break
-        i=$((i + 1))
-        sleep 0.2
-    done
-    rem=$(pidof jarvisd 2>/dev/null || true)
-    if [ -n "$rem" ]; then
-        for p in $rem; do kill -9 "$p" 2>/dev/null || true; done
-        sleep 0.5
+if [ -x "$data/jarvisd.sh" ]; then
+    # Станция 1: loop → jarvis-supervisor → jarvisd (с -mic /dev/jarvisd/mic.sock).
+    /system/bin/sh "$data/jarvisd.sh" start
+else
+    old=$(pidof jarvisd 2>/dev/null || true)
+    if [ -n "$old" ]; then
+        for p in $old; do kill "$p" 2>/dev/null || true; done
+        i=0
+        while [ "$i" -lt 25 ]; do
+            pidof jarvisd >/dev/null 2>&1 || break
+            i=$((i + 1))
+            sleep 0.2
+        done
+        rem=$(pidof jarvisd 2>/dev/null || true)
+        if [ -n "$rem" ]; then
+            for p in $rem; do kill -9 "$p" 2>/dev/null || true; done
+            sleep 0.5
+        fi
     fi
+    setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &
 fi
-setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &
 sync"#
     )
 }
@@ -3822,6 +3827,7 @@ mod mic_and_script_tests {
 
         let station1 = android_install_script("/data/local/tmp/s", "station1-root", false, true, false, false);
         assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" stop"));
+        assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" start"));
         assert!(station1.contains("busybox-smp pidof"));
         assert!(!with_mic.contains("jarvisd.sh\" stop"));
     }
