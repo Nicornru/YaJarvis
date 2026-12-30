@@ -113,10 +113,28 @@ sys.exit(subprocess.call(command + args))
     Invoke-BuildTool $zig cc @armhf -O2 -s '-Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib' -o $bioArmhf station/jarvis_bio.c -ldl -lm
     Set-BuildEnv JARVIS_BIO_ARM64_PATH $bioArm64
     Set-BuildEnv JARVIS_BIO_ARMHF_PATH $bioArmhf
+    $ndkDir = @($env:ANDROID_NDK_HOME, $env:ANDROID_NDK_ROOT, 'D:\Tools\android\android-ndk-r26d') |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Container) } |
+        Select-Object -First 1
+    if ($ndkDir) {
+        $ndkClang = Join-Path $ndkDir 'toolchains/llvm/prebuilt/windows-x86_64/bin/aarch64-linux-android23-clang.cmd'
+        if (Test-Path -LiteralPath $ndkClang -PathType Leaf) {
+            $bioAndroidArm64 = Join-Path $tools 'jarvis-bio-android-arm64'
+            Invoke-BuildTool $ndkClang -O2 -s -o $bioAndroidArm64 station/jarvis_bio.c -ldl -lm
+            Set-BuildEnv JARVIS_BIO_ANDROID_ARM64_PATH $bioAndroidArm64
+        } else {
+            Write-Warning "Android NDK clang not found at $ndkClang; skipping jarvis-bio-android-arm64"
+        }
+    } else {
+        Write-Warning "Android NDK not found; skipping jarvis-bio-android-arm64"
+    }
     Set-BuildEnv JARVIS_VQE_ARM64_PATH $vqeArm64
     Set-BuildEnv JARVIS_VQE_ARMHF_PATH $vqeArmhf
     Invoke-BuildTool $zig cc -target arm-linux-gnueabihf.2.17 -Os -s -o (Join-Path $tools 'mini1-pcm') station/mini1-pcm.c -ldl
     Set-BuildEnv JARVIS_MINI1_PCM_PATH (Join-Path $tools 'mini1-pcm')
+    $pcSound = Join-Path $tools 'pc-sound.exe'
+    Invoke-BuildTool $zig cc -target x86_64-windows-gnu -Os -s -municode -Wall -Wextra '-Wl,--subsystem,windows' -o $pcSound station/pc_sound.c -lole32 -loleaut32 -lws2_32 -lavrt -lshell32 -luser32 -lgdi32 -ladvapi32 -luuid
+    Set-BuildEnv JARVIS_PC_SOUND_PATH $pcSound
 
     $builds = @()
     $coreAssets = @()

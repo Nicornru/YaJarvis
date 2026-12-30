@@ -8,6 +8,7 @@ use std::path::Path;
 
 pub const OVERRIDE_PATTERNS_DIR: &str = "/data/opt/jarvisd/ledpatterns";
 pub const VENDOR_PATTERNS_DIR: &str = "/system/vendor/quasar/ledpatterns";
+pub const ANDROID_PATTERNS_DIR: &str = "/data/data/com.yandex.io.sdk/files/system/ledpatterns";
 pub const CLOCK_BINSCLED_DIR: &str = "/system/vendor/quasar/ledpatterns/clock";
 
 const SMOOTH_STEP_MS: u32 = 40;
@@ -354,7 +355,8 @@ impl LedCatalog {
     pub fn discover_default() -> Self {
         Self::discover_from_dirs(
             &[&Path::new(OVERRIDE_PATTERNS_DIR).join("ring"), Path::new(OVERRIDE_PATTERNS_DIR),
-              &Path::new(VENDOR_PATTERNS_DIR).join("ring"), Path::new(VENDOR_PATTERNS_DIR)],
+              &Path::new(VENDOR_PATTERNS_DIR).join("ring"), Path::new(VENDOR_PATTERNS_DIR),
+              Path::new(ANDROID_PATTERNS_DIR)],
             Path::new(CLOCK_BINSCLED_DIR),
         )
     }
@@ -365,9 +367,9 @@ impl LedCatalog {
             ("listening", &["jarvis_listening.led", "alice_listening.led"]),
             ("thinking", &["jarvis_thinking.led", "alice_thinking.led", "connecting_to_network.led"]),
             ("speaking", &["jarvis_speaking.led", "alice_speaking.led"]),
-            ("alarm", &["jarvis_alarm.led", "timer.led"]),
+            ("alarm", &["jarvis_alarm.led", "timer.led", "budilnik-12.led"]),
             ("error", &["jarvis_error.led", "error.led"]),
-            ("bluetooth", &["jarvis_bluetooth.led", "bluetooth_pairing.led"]),
+            ("bluetooth", &["jarvis_bluetooth.led", "bluetooth_pairing.led", "bluetooth_playing.led"]),
             ("volume", &["jarvis_volume.led", "volume.led"]),
         ];
         let mut loaded: HashMap<&str, LedPattern> = HashMap::new();

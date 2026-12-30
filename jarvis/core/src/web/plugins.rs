@@ -219,7 +219,11 @@ fn schedule_reboot(app: App, plugins: Vec<String>, operation: MutexGuard<'static
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         }
         log::info!("плагины: перезагрузка после обновления {}", plugins.join(", "));
-        match tokio::process::Command::new("/sbin/reboot").status().await {
+        #[cfg(target_os = "linux")]
+        let reboot_bin = super::standalone::find_reboot_bin().unwrap_or("/sbin/reboot");
+        #[cfg(not(target_os = "linux"))]
+        let reboot_bin = "/sbin/reboot";
+        match tokio::process::Command::new(reboot_bin).status().await {
             Ok(status) if status.success() => {
                 tokio::time::sleep(std::time::Duration::from_secs(20)).await;
                 log::error!("плагины: колонка не отключилась после команды перезагрузки");

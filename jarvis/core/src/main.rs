@@ -4,6 +4,8 @@
 
 mod alice;
 mod alice_music;
+mod android_players;
+mod blocking;
 mod phrasespot;
 mod launchpatch;
 mod audio;
@@ -45,12 +47,16 @@ mod lat;
 mod journal;
 mod rnnt;
 mod offline_voice;
+mod own_sound;
 mod own_voice;
+mod pc_sound;
 mod led;
 mod led_face;
 mod led_midi;
 mod led_mini2;
 mod led_pattern;
+#[cfg(target_os = "linux")]
+mod led_ring;
 mod led_scene;
 mod led_spectrum;
 mod music_art;
@@ -60,6 +66,7 @@ mod plugin_voice;
 mod llm;
 mod logkeep;
 mod maintenance;
+mod max_mic_ctl;
 mod mdns;
 mod mic_stats;
 mod gemini;
@@ -85,6 +92,7 @@ mod timers;
 mod tools;
 mod updates;
 mod telemetry;
+mod vinyl;
 mod vpn;
 mod wake_prep;
 mod vpn_sub;
@@ -749,6 +757,7 @@ async fn run(f: Flags, store: settings::Store) {
         });
     }
     leds.make_global();
+    vinyl::on_start({ let leds = leds.clone(); move || leds.redraw() });
     #[cfg(target_os = "linux")]
     cradle::start(&f.data, &leds);
     leds.set_muted(mic.is_muted());
@@ -863,7 +872,7 @@ async fn run(f: Flags, store: settings::Store) {
             }
         }
     }
-    let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"));
+    let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"), 1);
     tokio::spawn(chatgpt::warm_loop(host.clone(), store.clone()));
     let journal = Arc::new(journal::Journal::default());
     let memory = {
@@ -1207,6 +1216,9 @@ async fn run(f: Flags, store: settings::Store) {
         );
         let e = Arc::downgrade(&engine);
         let duck_store = store.clone();
+        if let Some(uid) = android_players::alice_uid() {
+            android_players::start(uid);
+        }
         music::alice_duck_loop(
             music,
             move || e.upgrade().is_some_and(|e| e.ducks_music()),
@@ -1314,10 +1326,12 @@ async fn run(f: Flags, store: settings::Store) {
                 });
             }
             buttons::ButtonAction::VolumeUp | buttons::ButtonAction::VolumeDown => {
-                if app.store.with(|s| s.standalone_no_alice)
+                if !speakervol::steps_are_ours(hardware::station_model().id, || app.store.with(|s| s.standalone_no_alice)
                     || !speakervol::is_alice_available()
-                    || buttons::media_grabbed()
+                    || buttons::media_grabbed())
                 {
+                    speakervol::firmware_volume_changed();
+                } else {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
                     if app.engine.music.phone.playing() {
                         let e = app.engine.clone();

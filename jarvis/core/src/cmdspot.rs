@@ -540,6 +540,9 @@ fn detect_userland_arch_in(
 
 #[cfg(target_os = "linux")]
 fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
+    if crate::hardware::is_android_iosdk() {
+        return Err("штатная библиотека команд не поддерживается на Android (io.sdk)");
+    }
     let tap = path.with_file_name("vqe_tap.so");
     let dirs: Vec<&Path> = LIB_DIRS.iter().map(Path::new).collect();
     let has_armhf_ld = Path::new("/lib/ld-linux-armhf.so.3").is_file();
@@ -557,6 +560,17 @@ fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
         _ => return Err("архитектура штатной библиотеки команд не поддерживается"),
     };
     if !Path::new(loader).is_file() {
+        // Android tulip ships Bionic. Keep the separately installed NDK helper
+        // instead of overwriting it with the bundled glibc executable.
+        if arch == (2, 183) && Path::new("/system/bin/linker64").is_file()
+            && elf_arch(path) == Some(arch)
+            && std::fs::read(path).is_ok_and(|bin| {
+                let interp = b"/system/bin/linker64\0";
+                bin.windows(interp.len()).any(|w| w == interp)
+            })
+        {
+            return Ok(());
+        }
         return Err("на прошивке нет загрузчика для распознавателя");
     }
     // Both builds ship with the core: an update fixes the helper without a full reinstall
@@ -1060,11 +1074,19 @@ fn activation_model_dir_in(kind: &str, configs: &[&Path], roots: &[&Path]) -> Op
     activation_model_dirs_in(kind, configs, roots).into_iter().next()
 }
 
-const SPOTTER_CONFIGS: [&str; 2] = ["/data/quasar/data/spotter.json", "/data/quasar/spotter.json"];
-const SPOTTER_ROOTS: [&str; 5] = [
-    "/system/vendor/quasar/spotter_models", "/data/quasar/data/spotter_model",
-    "/data/quasar/data/spotter_models", "/system/vendor/quasar/spotter_model",
+const SPOTTER_CONFIGS: [&str; 3] = [
+    "/data/quasar/data/spotter.json",
+    "/data/quasar/spotter.json",
+    "/data/data/com.yandex.io.sdk/files/data/data/spotter.json",
+];
+const SPOTTER_ROOTS: [&str; 7] = [
+    "/system/vendor/quasar/spotter_models",
+    "/data/quasar/data/spotter_model",
+    "/data/quasar/data/spotter_models",
+    "/system/vendor/quasar/spotter_model",
     "/data/quasar/spotter_models",
+    "/data/data/com.yandex.io.sdk/files/system/spotter_models",
+    "/data/data/com.yandex.io.sdk/files/data/data/spotter_model",
 ];
 
 pub fn activation_model_dirs_for(kind: &str) -> Vec<PathBuf> {

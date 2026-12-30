@@ -5,9 +5,8 @@
 //! Called only on a candidate barge; no new buffering latency.
 use std::{collections::VecDeque, sync::OnceLock};
 const WINDOW: usize = 160;
-// Live AEC delay can reach 164 ms + ~14 ms DSP delay + 100 ms path
-// uncertainty. The old 250 ms ring truncated that very search interval.
-const MAX_LAG: usize = 400 * 4;
+// Live AEC delay on Android AAudio can reach ~320-380 ms + ~14 ms DSP delay + headroom.
+const MAX_LAG: usize = 500 * 4;
 const FP_FRAME: usize = 80; // 20ms at 4 kHz
 const FP_HOP: usize = 40; // 10ms
 const FP_FRAMES: usize = 10;
@@ -22,7 +21,7 @@ const THRESHOLD: f32 = 0.72;
 // acoustic-path interval relative to the AEC delay estimate. A distant peak
 // can be coincidental periodic similarity (two people with similar pitch).
 fn plausible_peak(score: f32, lag_ms: f32, aec_delay_ms: i32, dsp_delay_ms: f32) -> bool {
-    if aec_delay_ms < 0 || aec_delay_ms > 250 {
+    if aec_delay_ms < 0 || aec_delay_ms > 420 {
         return false;
     }
     let modeled = aec_delay_ms as f32 + dsp_delay_ms;
@@ -75,7 +74,7 @@ impl RenderCoherence {
     /// *positive* echo evidence, not proof of near-end speech when absent.
     pub(crate) fn likely_distorted_echo(&mut self, aec_delay_ms: i32, dsp_delay_ms: f32) -> bool {
         if self.capture.len() != FP_HISTORY || self.render.len() < FP_HISTORY
-            || !(0..=250).contains(&aec_delay_ms) {
+            || !(0..=420).contains(&aec_delay_ms) {
             return false;
         }
         let capture=self.capture.make_contiguous();
@@ -373,6 +372,42 @@ mod tests {
         c.clear();
         for _ in 0..40 {c.push(&zero,&zero);}
         assert!(!c.likely_distorted_echo(164,14.));
+    }
+
+    #[test]
+    fn vetoes_echo_at_android_aaudio_delay_320ms() {
+        let n = 16000;
+        let render = sounding_pair(n, 0.4, 0.4, false);
+        let changed = sounding_pair(n, 0.4, 0.4, true);
+        let near = sounding_pair(n, 3.8, 3.8, true);
+        let lag = 330 * 16; // 316ms AEC + 14ms DSP
+        let mut capture = vec![0.; n];
+        for i in lag..n {
+            capture[i] = render[i - lag] * 0.25;
+        }
+        let mut c = RenderCoherence::default();
+        for (r, e) in render.chunks(160).zip(capture.chunks(160)) {
+            c.push(r, e);
+        }
+        assert!(c.likely_echo(316, 14.), "expected waveform echo veto at 316ms, got {:?}", c.score());
+
+        c.clear();
+        for i in lag..n {
+            capture[i] = changed[i - lag] * 0.25;
+        }
+        for (r, e) in render.chunks(160).zip(capture.chunks(160)) {
+            c.push(r, e);
+        }
+        assert!(c.likely_distorted_echo(316, 14.), "expected spectral echo veto at 316ms");
+
+        c.clear();
+        for i in lag..n {
+            capture[i] = near[i] * 0.25;
+        }
+        for (r, e) in render.chunks(160).zip(capture.chunks(160)) {
+            c.push(r, e);
+        }
+        assert!(!c.likely_echo(316, 14.) && !c.likely_distorted_echo(316, 14.));
     }
 
     #[test]

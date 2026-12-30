@@ -26,6 +26,9 @@ static void (*p_setdir)(AAudioStreamBuilder *, int32_t);
 static void (*p_setfmt)(AAudioStreamBuilder *, int32_t);
 static void (*p_setch)(AAudioStreamBuilder *, int32_t);
 static void (*p_setrate)(AAudioStreamBuilder *, int32_t);
+static void (*p_setusage)(AAudioStreamBuilder *, int32_t);
+static void (*p_setcontent)(AAudioStreamBuilder *, int32_t);
+static void (*p_setperf)(AAudioStreamBuilder *, int32_t);
 static aaudio_result_t (*p_open)(AAudioStreamBuilder *, AAudioStream **);
 static aaudio_result_t (*p_start)(AAudioStream *);
 static aaudio_result_t (*p_write)(AAudioStream *, const void *, int32_t, int64_t);
@@ -33,6 +36,13 @@ static aaudio_result_t (*p_stop)(AAudioStream *);
 static aaudio_result_t (*p_wait)(AAudioStream *, aaudio_stream_state_t, aaudio_stream_state_t *, int64_t);
 static aaudio_result_t (*p_close)(AAudioStream *);
 static const char *(*p_text)(aaudio_result_t);
+static int32_t (*p_getburst)(AAudioStream *);
+static int32_t (*p_getcap)(AAudioStream *);
+static aaudio_result_t (*p_setbuf)(AAudioStream *, int32_t);
+static int32_t (*p_getbuf)(AAudioStream *);
+static int32_t (*p_getrate)(AAudioStream *);
+static int32_t (*p_getch)(AAudioStream *);
+static int32_t (*p_getperf)(AAudioStream *);
 
 static int load_aaudio(void **out_lib) {
     void *h = dlopen("libaaudio.so", RTLD_NOW | RTLD_LOCAL);
@@ -46,6 +56,9 @@ static int load_aaudio(void **out_lib) {
     *(void **)&p_setfmt = dlsym(h, "AAudioStreamBuilder_setFormat");
     *(void **)&p_setch = dlsym(h, "AAudioStreamBuilder_setChannelCount");
     *(void **)&p_setrate = dlsym(h, "AAudioStreamBuilder_setSampleRate");
+    *(void **)&p_setusage = dlsym(h, "AAudioStreamBuilder_setUsage");
+    *(void **)&p_setcontent = dlsym(h, "AAudioStreamBuilder_setContentType");
+    *(void **)&p_setperf = dlsym(h, "AAudioStreamBuilder_setPerformanceMode");
     *(void **)&p_open = dlsym(h, "AAudioStreamBuilder_openStream");
     *(void **)&p_start = dlsym(h, "AAudioStream_requestStart");
     *(void **)&p_write = dlsym(h, "AAudioStream_write");
@@ -53,6 +66,13 @@ static int load_aaudio(void **out_lib) {
     *(void **)&p_wait = dlsym(h, "AAudioStream_waitForStateChange");
     *(void **)&p_close = dlsym(h, "AAudioStream_close");
     *(void **)&p_text = dlsym(h, "AAudio_convertResultToText");
+    *(void **)&p_getburst = dlsym(h, "AAudioStream_getFramesPerBurst");
+    *(void **)&p_getcap = dlsym(h, "AAudioStream_getBufferCapacityInFrames");
+    *(void **)&p_setbuf = dlsym(h, "AAudioStream_setBufferSizeInFrames");
+    *(void **)&p_getbuf = dlsym(h, "AAudioStream_getBufferSizeInFrames");
+    *(void **)&p_getrate = dlsym(h, "AAudioStream_getSampleRate");
+    *(void **)&p_getch = dlsym(h, "AAudioStream_getChannelCount");
+    *(void **)&p_getperf = dlsym(h, "AAudioStream_getPerformanceMode");
     if (!p_create || !p_bdel || !p_setfmt || !p_setch || !p_setrate ||
         !p_open || !p_start || !p_write || !p_stop || !p_wait || !p_close) {
         fprintf(stderr, "aaudio-sink: missing required AAudio symbols\n");
@@ -63,7 +83,7 @@ static int load_aaudio(void **out_lib) {
     return 0;
 }
 
-static AAudioStream *open_stream(int rate, int channels) {
+static AAudioStream *open_stream(int rate, int channels, int usage, int content, int perf, int buffer_bursts, int verbose) {
     AAudioStreamBuilder *b = NULL;
     aaudio_result_t r = p_create(&b);
     if (r != AAUDIO_OK || !b) {
@@ -75,6 +95,9 @@ static AAudioStream *open_stream(int rate, int channels) {
     p_setfmt(b, AAUDIO_FORMAT_PCM_I16);
     p_setch(b, channels);
     p_setrate(b, rate);
+    if (usage >= 0 && p_setusage) p_setusage(b, usage);
+    if (content >= 0 && p_setcontent) p_setcontent(b, content);
+    if (perf >= 0 && p_setperf) p_setperf(b, perf);
 
     AAudioStream *stream = NULL;
     r = p_open(b, &stream);
@@ -82,6 +105,26 @@ static AAudioStream *open_stream(int rate, int channels) {
     if (r != AAUDIO_OK || !stream) {
         fprintf(stderr, "aaudio-sink: openStream rc=%d %s\n", r, p_text ? p_text(r) : "");
         return NULL;
+    }
+    if (buffer_bursts > 0 && p_setbuf && p_getburst) {
+        int32_t burst = p_getburst(stream);
+        int32_t cap = p_getcap ? p_getcap(stream) : 0;
+        if (burst > 0) {
+            int32_t target = burst * buffer_bursts;
+            if (target < burst) target = burst;
+            if (cap > 0 && target > cap) target = cap;
+            (void)p_setbuf(stream, target);
+        }
+    }
+    if (verbose) {
+        fprintf(stderr, "aaudio-sink: rate=%d ch=%d burst=%d bufsize=%d cap=%d perf=%d usage=%d content=%d\n",
+                p_getrate ? p_getrate(stream) : rate,
+                p_getch ? p_getch(stream) : channels,
+                p_getburst ? p_getburst(stream) : -1,
+                p_getbuf ? p_getbuf(stream) : -1,
+                p_getcap ? p_getcap(stream) : -1,
+                p_getperf ? p_getperf(stream) : -1,
+                usage, content);
     }
     r = p_start(stream);
     if (r != AAUDIO_OK) {
@@ -113,15 +156,32 @@ int main(int argc, char **argv) {
     int rate = 48000;
     int channels = 1;
     int chunk_frames = 1024;
+    int usage = -1;
+    int content = -1;
+    int perf = -1;
+    int buffer_bursts = 2;
+    int mono_to_stereo = 0;
+    int verbose = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--rate") == 0 && i + 1 < argc) rate = atoi(argv[++i]);
         else if (strcmp(argv[i], "--channels") == 0 && i + 1 < argc) channels = atoi(argv[++i]);
         else if (strcmp(argv[i], "--chunk") == 0 && i + 1 < argc) chunk_frames = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--usage") == 0 && i + 1 < argc) usage = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--content") == 0 && i + 1 < argc) content = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--perf") == 0 && i + 1 < argc) perf = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--buffer-bursts") == 0 && i + 1 < argc) buffer_bursts = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--mono-to-stereo") == 0) mono_to_stereo = 1;
+        else if (strcmp(argv[i], "--verbose") == 0) verbose = 1;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [--rate HZ] [--channels N] [--chunk FRAMES]\n", argv[0]);
+            printf("Usage: %s [--rate HZ] [--channels N] [--chunk FRAMES] [--usage ID] [--content ID] [--perf ID] [--buffer-bursts N] [--mono-to-stereo] [--verbose]\n", argv[0]);
             return 0;
         }
+    }
+    int out_channels = mono_to_stereo ? 2 : channels;
+    if (mono_to_stereo && channels != 1) {
+        fprintf(stderr, "aaudio-sink: --mono-to-stereo requires --channels 1\n");
+        return 2;
     }
     if (rate < 8000 || rate > 192000 || channels < 1 || channels > 8 || chunk_frames < 64) {
         fprintf(stderr, "aaudio-sink: invalid args (rate=%d ch=%d chunk=%d)\n", rate, channels, chunk_frames);
@@ -139,9 +199,13 @@ int main(int argc, char **argv) {
     if (load_aaudio(&lib) != 0) return 1;
 
     size_t frame_bytes = (size_t)channels * sizeof(int16_t);
+    size_t out_frame_bytes = (size_t)out_channels * sizeof(int16_t);
     size_t buf_bytes = (size_t)chunk_frames * frame_bytes;
     uint8_t *buf = malloc(buf_bytes);
-    if (!buf) {
+    int16_t *stereo_buf = mono_to_stereo ? malloc((size_t)chunk_frames * out_frame_bytes) : NULL;
+    if (!buf || (mono_to_stereo && !stereo_buf)) {
+        free(buf);
+        free(stereo_buf);
         dlclose(lib);
         return 3;
     }
@@ -156,17 +220,26 @@ int main(int argc, char **argv) {
         if (frames == 0) break;
 
         if (!stream) {
-            stream = open_stream(rate, channels);
+            stream = open_stream(rate, out_channels, usage, content, perf, buffer_bursts, verbose);
             if (!stream) {
                 rc = 1;
                 break;
             }
         }
+        const void *write_ptr = buf;
+        if (mono_to_stereo) {
+            const int16_t *in_s = (const int16_t *)buf;
+            for (size_t f = 0; f < frames; f++) {
+                stereo_buf[f * 2] = in_s[f];
+                stereo_buf[f * 2 + 1] = in_s[f];
+            }
+            write_ptr = stereo_buf;
+        }
         size_t off_frames = 0;
         while (off_frames < frames && !g_stop) {
             aaudio_result_t w = p_write(
                 stream,
-                buf + off_frames * frame_bytes,
+                (const uint8_t *)write_ptr + off_frames * out_frame_bytes,
                 (int32_t)(frames - off_frames),
                 1000000000LL
             );
@@ -199,6 +272,7 @@ int main(int argc, char **argv) {
         }
     }
     if (stream) p_close(stream);
+    free(stereo_buf);
     free(buf);
     dlclose(lib);
     return rc;

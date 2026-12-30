@@ -82,6 +82,7 @@
   import { ask } from "#helpers/ask.js";
   import { settingFor } from "#helpers/preferences.js";
   import House from "./House.svelte";
+  import PcSound from "./PcSound.svelte";
   import VoiceGlobal from "./VoiceGlobal.svelte";
   import Rooms from "./Rooms.svelte";
   import SystemSounds from "./SystemSounds.svelte";
@@ -391,9 +392,11 @@
 {/snippet}
 
 {#snippet standaloneFields()}
+  {#if state.standalone?.no_alice_supported !== false}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
     "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
+  {/if}
   {#if state.standalone?.reboot_required}
     <div class="f">
       <label for="speaker-reboot">{settings.standalone_no_alice ? "Алиса ещё работает" : "Алиса ещё не вернулась"}</label>
@@ -466,6 +469,7 @@
     <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
       placeholder={dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
   </div>
+  {#if state.speaker?.wifi_ap_supported !== false}
   <div class="f">
     <label for="wifi-ap">Другая сеть Wi-Fi</label>
     <button id="wifi-ap" type="button" class="btn" disabled={wifiApStarting} onclick={startWifiAp}>
@@ -473,6 +477,7 @@
     </button>
     <small>Колонка включит сеть YaJarvis-Setup для настройки. То же — 5 нажатий кнопки микрофона.</small>
   </div>
+  {/if}
 {/snippet}
 
 {#snippet locationFields()}
@@ -729,6 +734,7 @@
   hearingFields)}
   {@render settingSection("Эквалайзер", "", equalizerFields)}
   <Rooms {settings} {pending} {save}/>
+  <PcSound />
 
 {:else if section==="sounds"}
   <SystemSounds {settings} {pending} {save} />

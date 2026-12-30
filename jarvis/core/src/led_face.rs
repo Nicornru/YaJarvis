@@ -28,6 +28,12 @@ impl Mood {
         Mood::Surprised, Mood::Love, Mood::Laugh, Mood::Sleepy,
     ];
 
+    /// Порядок, в котором показываем все эмоции подряд.
+    pub const PARADE: [Mood; 9] = [
+        Mood::Happy, Mood::Laugh, Mood::Love, Mood::Surprised, Mood::Kind,
+        Mood::Meh, Mood::Sad, Mood::Angry, Mood::Sleepy,
+    ];
+
     pub fn id(self) -> &'static str {
         match self {
             Mood::Angry => "angry",
@@ -90,6 +96,17 @@ impl Mood {
             Mood::Sleepy => 265.0,
         }
     }
+}
+
+/// «Покажи эмоции», «покажи все свои эмоции», «какие у тебя есть эмоции, покажи». Одну названную эмоцию выбирает модель.
+pub fn asks_all_moods(text: &str) -> bool {
+    let text = crate::fastcmd::norm_text(text);
+    let words: Vec<&str> = text.split_whitespace().filter(|w| !matches!(*w,
+        "джарвис" | "jarvis" | "алиса" | "ну" | "эй" | "слушай" | "давай" | "а" | "пожалуйста" | "мне" | "нам" | "все" | "свои" | "твои"
+        | "разные" | "какие" | "у" | "тебя" | "есть" | "умеешь" | "ка" | "еще" | "раз" | "теперь" | "подряд" | "по" | "очереди" | "на" | "экране")).collect();
+    let show = |w: &str| matches!(w, "покажи" | "показывай" | "показать" | "изобрази" | "продемонстрируй");
+    let moods = |w: &str| matches!(w, "эмоции" | "емоции" | "эмоций" | "настроения" | "мимику");
+    matches!(words[..], [a, b] if show(a) && moods(b) || moods(a) && show(b))
 }
 
 /// Что сейчас выражает лицо.
@@ -583,6 +600,19 @@ mod tests {
 
     fn horizontal_or_vertical_only(frame: &Frame) -> bool {
         frame.iter().all(|&v| v <= 100)
+    }
+
+    /// 30.12.2026, Паша: «А фраза покажи эмоции работает?»
+    #[test]
+    fn show_your_emotions_is_a_command() {
+        for yes in ["Покажи эмоции", "Джарвис, покажи все свои эмоции!", "Ну покажи-ка мне эмоции", "Какие у тебя есть эмоции? Покажи", "покажи эмоции ещё раз"] {
+            assert!(asks_all_moods(yes), "{yes}");
+        }
+        for no in ["Покажи злость", "Покажи эмоцию радости", "Что такое эмоции", "Покажи погоду", "Мне не нравятся твои эмоции", "эмоции"] {
+            assert!(!asks_all_moods(no), "{no}");
+        }
+        let all: std::collections::HashSet<_> = Mood::PARADE.iter().map(|m| m.id()).collect();
+        assert_eq!(all.len(), Mood::ALL.len(), "показываем каждую по разу");
     }
 
     #[test]

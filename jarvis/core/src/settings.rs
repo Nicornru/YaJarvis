@@ -203,6 +203,15 @@ pub enum MusicDisplayStyle {
     OrionMirror,
     OrionPulse,
     OrionWave,
+    // Пресеты штатного эквалайзера экрана 25×16 Станции Макс.
+    MaxWaveCenter,
+    MaxBarsBottom,
+    MaxBarsCenter,
+    MaxFlame,
+    MaxBricks,
+    MaxPads,
+    MaxFluid,
+    MaxRandom,
     /// Бегущая строка из названия текущего трека.
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
@@ -219,11 +228,31 @@ pub enum MusicDisplayStyle {
 
 impl MusicDisplayStyle {
     pub fn supported_on(self, model: &str) -> bool {
-        !self.orion_eq() || model == "station3"
+        if self.max_eq() {
+            model == "max"
+        } else if self.orion_eq() {
+            matches!(model, "station3" | "max")
+        } else {
+            true
+        }
     }
 
     pub fn orion_eq(self) -> bool {
         matches!(self, Self::OrionSpectrum | Self::OrionColumns | Self::OrionMirror | Self::OrionPulse | Self::OrionWave)
+    }
+
+    pub fn max_eq(self) -> bool {
+        matches!(
+            self,
+            Self::MaxWaveCenter
+                | Self::MaxBarsBottom
+                | Self::MaxBarsCenter
+                | Self::MaxFlame
+                | Self::MaxBricks
+                | Self::MaxPads
+                | Self::MaxFluid
+                | Self::MaxRandom
+        )
     }
 
 }
@@ -881,6 +910,8 @@ pub struct Settings {
     pub ha_categories: HaCategories,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ha_bridge_token: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pc_sound_key: String,
     pub ha_sound_target: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub ha_phrases: Vec<HaPhrase>,
@@ -1133,6 +1164,7 @@ impl Default for Settings {
             home_assistant: Value::Object(Map::new()),
             ha_categories: HaCategories::default(),
             ha_bridge_token: String::new(),
+            pc_sound_key: String::new(),
             ha_sound_target: String::new(),
             ha_phrases: vec![],
             password_hash: String::new(),
@@ -2130,6 +2162,8 @@ mod tests {
                 s.led.music_display = style;
                 assert!(!s.normalize_music_display("station3"));
                 assert_eq!(s.led.music_display, style);
+                assert!(!s.normalize_music_display("max"));
+                assert_eq!(s.led.music_display, style);
                 assert!(s.normalize_music_display(model));
                 assert_eq!(s.led.music_display, Bars);
                 assert!(!s.normalize_music_display(model));
@@ -2138,6 +2172,16 @@ mod tests {
                 s.led.music_display = style;
                 assert!(!s.normalize_music_display(model));
                 assert_eq!(s.led.music_display, style);
+            }
+            for style in [MaxWaveCenter, MaxBarsBottom, MaxBarsCenter, MaxFlame, MaxBricks, MaxPads, MaxFluid, MaxRandom] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display("max"));
+                assert_eq!(s.led.music_display, style);
+                assert!(s.normalize_music_display("station3"));
+                assert_eq!(s.led.music_display, Bars);
+                s.led.music_display = style;
+                assert!(s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, Bars);
             }
         }
     }

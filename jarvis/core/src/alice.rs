@@ -394,7 +394,7 @@ pub fn follow_log(path: &'static str, on_line: impl Fn(&str) + Send + 'static) {
 }
 
 pub fn follow_logs(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'static>)>) {
-    if watches.is_empty() {
+    if watches.is_empty() || crate::hardware::is_android_iosdk() {
         return;
     }
     std::thread::Builder::new()
@@ -630,6 +630,23 @@ pub(crate) fn voice_daemon_running() -> bool {
     voice_daemon_processes().next().is_some()
 }
 
+/// Запущена ли Алиса в составе Android-прошивки Станции Макс (`com.yandex.io.sdk`).
+/// Отдельно от `voice_daemon_running()`, чтобы не менять логику `draws_ring()` и часов Миди.
+pub(crate) fn android_running() -> bool {
+    if !crate::hardware::is_android() {
+        return false;
+    }
+    std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|entry| {
+        let path = entry.path();
+        if !path.file_name().is_some_and(|n| n.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
+            return false;
+        }
+        std::fs::read(path.join("cmdline")).is_ok_and(|cmd| {
+            cmd.split(|&b| b == 0).next().is_some_and(|arg0| arg0 == b"com.yandex.io.sdk")
+        })
+    })
+}
+
 /// Запущена ли Алиса. Список процессов читаем не чаще раза в две секунды.
 pub(crate) fn present() -> bool {
     static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
@@ -765,6 +782,9 @@ fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32
 
 /// На Midi/Mini Алиса стартует раньше нас со штатным профилем — микрофона нет, пока её не перезапустить.
 pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
+    if crate::hardware::is_android_iosdk() {
+        return;
+    }
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(25));
         if mic.online() || mic.is_muted() || std::path::Path::new("/data/opt/jarvisd/no-alice").exists()

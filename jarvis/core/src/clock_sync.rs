@@ -124,7 +124,7 @@ pub fn start() {
     let _ = std::thread::Builder::new().name("clock-sync".into()).stack_size(256 * 1024).spawn(|| {
         let mut unanswered = 0;
         loop {
-            let daemon = crate::bluetooth::has_running_comm(&["chronyd", "ntpd", "maind"]);
+            let daemon = crate::hardware::is_android() || crate::bluetooth::has_running_comm(&["chronyd", "ntpd", "maind"]);
             // Штатной службе даём время: три минуты, а если часы стоят на 1970 годе, то полминуты.
             let (patience, pause) = if is_set() { (3, 60) } else { (2, 15) };
             if daemon && synced() {

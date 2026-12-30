@@ -872,6 +872,9 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
             }
         }
         "connect" => {
+            if crate::hardware::is_android() {
+                return bad("На Станции Макс подключение к внешним Bluetooth-колонкам не поддерживается — подключайте телефон или ПК к самой колонке.");
+            }
             let Some(mac) = mac else {
                 return bad("Укажите корректный MAC-адрес устройства");
             };
@@ -1032,6 +1035,9 @@ pub async fn wifi_setup_get(State(app): State<App>) -> Json<Value> {
 }
 
 pub async fn wifi_setup_start(State(app): State<App>) -> Response {
+    if crate::hardware::is_android() {
+        return bad("На Станции Макс (Android) смена Wi-Fi выполняется через системные настройки колонки или приложение «Дом с Алисой»");
+    }
     if !cfg!(target_os = "linux") {
         return bad("Точка доступа Wi-Fi доступна только на колонке");
     }
@@ -1186,6 +1192,9 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
 }
 
 pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool), String> {
+    if crate::hardware::is_android() {
+        return Err("Режим «Без Алисы» на Android-прошивке Станции Макс не поддерживается.".into());
+    }
     if enabled && let Err(msg) = crate::vqe_ctl::verify_no_alice_ready(&app.data_dir) {
         return Err(msg);
     }
@@ -1274,21 +1283,32 @@ fn detached_script(data_dir: &std::path::Path, args: &[&str]) -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn find_reboot_bin() -> Option<&'static str> {
+    ["/sbin/reboot", "/system/bin/reboot", "/bin/reboot"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+}
+
 pub async fn reboot() -> Response {
     #[cfg(target_os = "linux")]
     {
-        if !std::path::Path::new("/sbin/reboot").exists() {
-            return bad("Команда /sbin/reboot не найдена");
-        }
+        let Some(reboot_bin) = find_reboot_bin() else {
+            return bad("Команда reboot не найдена");
+        };
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
             log::info!("веб-настройки: перезагрузка колонки по запросу из панели");
+            if crate::hardware::is_android() {
+                let _ = tokio::process::Command::new(reboot_bin).status().await;
+                return;
+            }
             // Скрипт сам дожмёт перезагрузку, если штатная зависнет на остановке служб.
             let data_dir = std::path::Path::new("/data/opt/jarvisd");
             if !crate::vqe_ctl::script_supports(data_dir, "reboot)")
                 || !detached_script(data_dir, &["reboot"])
             {
-                let _ = tokio::process::Command::new("/sbin/reboot").status().await;
+                let _ = tokio::process::Command::new(reboot_bin).status().await;
             }
         });
         return reply(StatusCode::OK, json!({"ok": true, "rebooting": true}));

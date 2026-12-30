@@ -13,6 +13,8 @@ const LAGS: std::ops::Range<usize> = RATE / 400..RATE / 75;
 const KEEP: usize = 250;
 /// Короче 0,25 с речи не судим.
 const ENOUGH: usize = 12;
+/// 0,7 с. Фраза в голос часто начинается глухо («почему», «поставь»), и 0,25 с такого начала похожи на шёпот.
+const LONG: usize = 35;
 /// Звонких отрезков в короткой фразе у голоса больше 36%, обычно за 85%, у шёпота около 10%, редко до 35%.
 const VOICED: f32 = 0.5;
 const WHISPER_SHARE: f32 = 0.35;
@@ -124,12 +126,22 @@ impl Meter {
         Some((limit(|f| f.hiss)?, limit(|f| f.voice)?))
     }
 
+    /// Сколько кадров по 20 мс говорили и сколько из них звонких.
+    fn said(&self) -> Option<(usize, usize)> {
+        let (hiss, voice) = self.speech()?;
+        Some(self.frames.iter().filter(|f| f.hiss >= hiss || f.voice >= voice)
+            .fold((0, 0), |(n, v), f| (n + 1, v + usize::from(f.pitch > VOICED && f.voice >= voice))))
+    }
+
     /// Доля звонких отрезков в речи. Ровный гул с тоном сам по себе звонким отрезком не считается.
     pub fn voiced(&self) -> Option<f32> {
-        let (hiss, voice) = self.speech()?;
-        let (said, voiced) = self.frames.iter().filter(|f| f.hiss >= hiss || f.voice >= voice)
-            .fold((0usize, 0usize), |(n, v), f| (n + 1, v + usize::from(f.pitch > VOICED && f.voice >= voice)));
+        let (said, voiced) = self.said()?;
         (said >= ENOUGH).then(|| voiced as f32 / said as f32)
+    }
+
+    /// Речи уже достаточно, чтобы по ней решить, что человек перешёл с голоса на шёпот.
+    pub fn long(&self) -> bool {
+        self.said().is_some_and(|(said, _)| said >= LONG)
     }
 
     /// Самый длинный отрезок голоса без перерыва, кадров.
@@ -175,14 +187,28 @@ pub fn name(clip: &[i16]) -> Meter {
 
 /// Имя шёпотом: модель слова училась на голосе и уверена в нём меньше. Порог для шёпота свой, но
 /// только если в записи действительно шёпот.
-#[derive(Default)]
 pub struct Name {
+    enough: f32,
     checked: Option<Instant>,
     /// Лучшая уверенность попытки, которая до порога не дошла.
     miss: Option<(Instant, f32)>,
 }
 
+impl Default for Name {
+    fn default() -> Self {
+        Self { enough: Self::ENOUGH, checked: None, miss: None }
+    }
+}
+
 impl Name {
+    /// Станция Макс чистит тихие голоса из соседней комнаты до шелеста, и он сходил за имя: за 15 минут при
+    /// включённом видео четыре раза, уверенность 0,27–0,31 (29.12.2026).
+    const ENOUGH_ON_MAX: f32 = 0.45;
+
+    pub fn on(station: &str) -> Self {
+        Self { enough: if station == "max" { Self::ENOUGH_ON_MAX } else { Self::ENOUGH }, ..Self::default() }
+    }
+
     /// В основном канале живой шёпот даёт 0,26–0,52. Другие слова шёпотом («барбарис», «кипарис»),
     /// шум воды и шипение выше 0,17 не поднимаются, а чужой разговор в комнате доходил до 0,22.
     const ENOUGH: f32 = 0.26;
@@ -199,7 +225,7 @@ impl Name {
 
     /// Пора проверить запись: уверенности для шёпота хватает. Не чаще раза в 100 мс.
     pub fn heard(&mut self, now: Instant, prob: f32) -> bool {
-        if prob < Self::ENOUGH || self.checked.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100)) {
+        if prob < self.enough || self.checked.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100)) {
             return false;
         }
         self.checked = Some(now);
@@ -311,6 +337,16 @@ mod tests {
         assert_eq!(whole.whispering(true), Some(false), "заговорили в голос — отвечаем в голос");
         for _ in 0..10 { whole.feed(&clip); }
         assert_eq!(whole.frames.len(), KEEP);
+    }
+
+    #[test]
+    fn a_murmur_next_door_is_not_a_whispered_name_on_the_max() {
+        let t = Instant::now();
+        for prob in [0.27, 0.30, 0.31] {
+            assert!(!Name::on("max").heard(t, prob));
+            assert!(Name::on("midi").heard(t, prob), "на остальных колонках порог прежний");
+        }
+        assert!(Name::on("max").heard(t, 0.57));
     }
 
     #[test]

@@ -142,6 +142,9 @@ impl Updater {
     }
 
     pub fn can_self_update(&self) -> bool {
+        if crate::hardware::is_android() {
+            return false;
+        }
         std::env::var_os("JARVIS_READY_PATH").is_some() || self.legacy_next_path().is_some()
     }
 
@@ -195,7 +198,7 @@ impl Updater {
         let settings = self.store.get();
         let previous = std::fs::read_to_string(self.data.join(FAILURE)).unwrap_or_default();
         json!({"version":crate::version(),"repo":self.repo(),"check":settings.update_check,"auto":settings.update_auto,
-            "auto_official":settings.auto_official_plugins(),
+            "auto_official":settings.auto_official_plugins(), "self_update":self.can_self_update(),
             "asset":format!("jarvisd-{}", jarvis_station::arch()), "stats":!settings.no_stats,
             "latest":s.candidate.as_ref().map(|c| &c.image.version),"notes":s.candidate.as_ref().map(|c| &c.notes),
             "available":s.candidate.as_ref().is_some_and(|c| self.can_apply(&c.image)),
@@ -333,7 +336,7 @@ impl Updater {
         log_msg: &str,
     ) {
         let target = self.data.join(target_name);
-        if jarvis_station::sha256(&target).is_ok_and(|cur| cur == expected_digest) {
+        if crate::blocking::block_in_place(|| jarvis_station::sha256(&target)).is_ok_and(|cur| cur == expected_digest) {
             return;
         }
         let Ok(bytes) = net::download(url, max_bytes).await else {
@@ -342,7 +345,7 @@ impl Updater {
         if bytes.len() < 5 || &bytes[..4] != b"\x7fELF" {
             return;
         }
-        if self.write_companion_atomic(&target, &bytes, expected_digest) {
+        if crate::blocking::block_in_place(|| self.write_companion_atomic(&target, &bytes, expected_digest)) {
             log::info!("{log_msg}");
         }
     }
@@ -357,7 +360,7 @@ impl Updater {
         if !target.is_file() {
             return;
         }
-        if jarvis_station::sha256(&target).is_ok_and(|cur| cur == expected_digest) {
+        if crate::blocking::block_in_place(|| jarvis_station::sha256(&target)).is_ok_and(|cur| cur == expected_digest) {
             return;
         }
         let Ok(bytes) = net::download(url, 128 << 10).await else {
@@ -366,7 +369,7 @@ impl Updater {
         if !bytes.starts_with(b"#!/bin/sh") || bytes.contains(&b'\r') {
             return;
         }
-        if self.write_companion_atomic(&target, &bytes, expected_digest) {
+        if crate::blocking::block_in_place(|| self.write_companion_atomic(&target, &bytes, expected_digest)) {
             log::info!("обновление: скрипт {target_name} обновлён");
         }
     }
@@ -507,6 +510,9 @@ impl Updater {
     }
 
     fn require_supervisor(&self, module: Option<&str>) -> Result<(), String> {
+        if crate::hardware::is_android() {
+            return Err("На Android самообновление ядра недоступно: замените бинарник jarvisd вручную".into());
+        }
         if std::env::var_os("JARVIS_READY_PATH").is_some() {
             if self.data.join(PENDING).exists() {
                 return Err("Сборка уже ждёт перезапуска".into());
@@ -533,7 +539,8 @@ impl Updater {
         official: Option<&Candidate>,
         module: Option<&str>,
     ) -> Result<(), String> {
-        let digest = jarvis_station::sha256(path).map_err(|e| e.to_string())?;
+        // ~10 МБ с флеша: sha256 и копия с fsync идут секунды — не на воркере рантайма
+        let digest = crate::blocking::block_in_place(|| jarvis_station::sha256(path)).map_err(|e| e.to_string())?;
         if official.is_some_and(|candidate| candidate.digest != digest) {
             return Err("Контрольная сумма не совпала".into());
         }
@@ -580,14 +587,14 @@ impl Updater {
                     })
                     .map_err(|e| e.to_string())?;
             }
-            let copied = (|| -> std::io::Result<()> {
+            let copied = crate::blocking::block_in_place(|| -> std::io::Result<()> {
                 std::fs::copy(path, &next)?;
                 std::fs::File::open(&next)?.sync_all()?;
                 jarvis_station::atomic(
                     &self.data.join(PENDING),
                     &serde_json::to_vec(&pending).map_err(std::io::Error::other)?,
                 )
-            })();
+            });
             if let Err(error) = copied {
                 if !self.data.join(PENDING).exists() {
                     let _ = std::fs::remove_file(next);
@@ -604,7 +611,7 @@ impl Updater {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let part = next.with_extension("next.part");
-            let copied = (|| -> std::io::Result<()> {
+            let copied = crate::blocking::block_in_place(|| -> std::io::Result<()> {
                 std::fs::copy(path, &part)?;
                 #[cfg(unix)]
                 {
@@ -613,7 +620,7 @@ impl Updater {
                 }
                 std::fs::File::open(&part)?.sync_all()?;
                 std::fs::rename(&part, &next)
-            })();
+            });
             if let Err(error) = copied {
                 let _ = std::fs::remove_file(&part);
                 return Err(error.to_string());

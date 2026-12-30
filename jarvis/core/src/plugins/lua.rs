@@ -1177,6 +1177,27 @@ mod tests {
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
+    /// На компьютере и на колонке без кольца режим честно отказывает, а без права его не видно вовсе.
+    #[tokio::test]
+    async fn vinyl_needs_a_permission_and_a_ring() {
+        let code = r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            if not jarvis.vinyl then return {hidden=true} end
+            local ok, why = jarvis.vinyl.start({step=0.075, idle=5})
+            return {ok=ok, why=why ~= nil, state=jarvis.vinyl.state(), stopped=jarvis.vinyl.stop()}
+        end}}}"#;
+        for (permissions, want) in [
+            (vec!["tools"], json!({"hidden": true})),
+            (vec!["tools", "vinyl"], json!({"ok": false, "why": true, "stopped": false,
+                "state": {"supported": false, "active": false, "music": false}})),
+        ] {
+            let (host, dir) = fixture(code, permissions).await;
+            let probe: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+            assert_eq!(probe, want);
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     #[tokio::test]
     async fn panel_pairing_uses_only_declared_actions_and_ephemeral_input() {
         let dir = std::env::temp_dir().join(format!("jarvis-panel-{}", crate::settings::rand_hex(6)));

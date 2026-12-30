@@ -7,7 +7,7 @@
 //! Если файла нет (другая колонка, другая прошивка), сцена рисуется своей анимацией.
 
 use crate::led_midi::{Frame, LOGO, RING, Rgb, SEGMENTS};
-use crate::led_pattern::{LedPattern, OVERRIDE_PATTERNS_DIR, VENDOR_PATTERNS_DIR, parse_led};
+use crate::led_pattern::{ANDROID_PATTERNS_DIR, LedPattern, OVERRIDE_PATTERNS_DIR, VENDOR_PATTERNS_DIR, parse_led};
 use std::{
     f64::consts::PI,
     path::{Path, PathBuf},
@@ -17,7 +17,9 @@ use std::{
 
 /// Паттерн прошивки по относительному пути («ring/lavalamp.led»): сначала свои, потом штатные.
 pub fn system_pattern(rel: &str) -> Option<Arc<LedPattern>> {
-    [OVERRIDE_PATTERNS_DIR, VENDOR_PATTERNS_DIR].iter().find_map(|dir| load(&Path::new(dir).join(rel)))
+    [OVERRIDE_PATTERNS_DIR, VENDOR_PATTERNS_DIR, ANDROID_PATTERNS_DIR]
+        .iter()
+        .find_map(|dir| load(&Path::new(dir).join(rel)))
 }
 
 fn load(path: &Path) -> Option<Arc<LedPattern>> {

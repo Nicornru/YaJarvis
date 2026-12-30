@@ -95,15 +95,14 @@ pub async fn upload(State(app): State<App>, Query(input): Query<Upload>, data: B
 }
 
 pub fn automatic(app: App) {
-    if !app.updater.can_self_update()
-        || std::env::var_os("JARVIS_NO_AUTOUPDATE").is_some()
-    {
+    if std::env::var_os("JARVIS_NO_AUTOUPDATE").is_some() {
         return;
     }
+    let can_self_update = app.updater.can_self_update();
     let data = app.data_dir.clone();
     // The supervisor keeps the old image until startup is confirmed. Afterwards,
     // its copy could still contain the machine code of a removed module.
-    if std::env::var_os("JARVIS_READY_PATH").is_some() {
+    if can_self_update && std::env::var_os("JARVIS_READY_PATH").is_some() {
         let (store, plugins) = (app.store.clone(), app.plugins.clone());
         tokio::spawn(async move {
             // Сборка может упасть и позже запуска: на первом слове или на плагине. Прежнюю держим
@@ -123,7 +122,7 @@ pub fn automatic(app: App) {
     tokio::spawn(async move {
         use std::time::Duration;
         tokio::time::sleep(Duration::from_secs(120)).await;
-        if app.data_dir.join(jarvis_station::PREVIOUS).exists() {
+        if can_self_update && app.data_dir.join(jarvis_station::PREVIOUS).exists() {
             // Прежняя сборка ещё занимает место, и обновлению плагинов его может не хватить.
             tokio::time::sleep(jarvis_station::PROBATION).await;
         }
@@ -132,6 +131,7 @@ pub fn automatic(app: App) {
             let (enabled, core, plugins, now) = app
                 .store
                 .with(|s| (s.update_check, s.update_auto, s.auto_official_plugins() || app.plugins.auto_updating(), s.now()));
+            let core = can_self_update && core;
             if enabled {
                 if app.updater.check_due() {
                     let _ = app.updater.check().await;

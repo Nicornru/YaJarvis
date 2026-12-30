@@ -65,6 +65,7 @@ pub(super) fn snapshot(raw: &str) -> BtStatus {
         .unwrap_or_default();
     st.devices = super::parse_managed_devices(raw);
     st.connections_known = st.supported;
+    st.supports_source = true;
     st.connected = st
         .devices
         .iter()
@@ -164,6 +165,14 @@ fn set_flag(name: &str, value: bool, fallback: &str) {
 pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            let mut opened = PAIRING.lock().unwrap();
+            let res = super::android::enable_pairing(alias);
+            if res.is_ok() {
+                *opened = Some(Instant::now());
+            }
+            return res;
+        }
         let mut opened = PAIRING.lock().unwrap();
         set_flag("Powered", true, "power");
         super::ensure_pairing_agent();
@@ -228,6 +237,14 @@ fn power_off() -> Result<String, String> {
 pub fn disable() -> Result<String, String> {
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            let mut opened = PAIRING.lock().unwrap();
+            let result = super::android::disable();
+            if result.is_ok() {
+                *opened = None;
+            }
+            return result;
+        }
         let mut opened = PAIRING.lock().unwrap();
         let result = power_off();
         if result.is_ok() {
@@ -290,12 +307,16 @@ pub(super) async fn check_idle(
             return;
         }
         if end_pairing {
-            // End discovery without disconnecting an already paired phone.
-            set_flag("Discoverable", false, "discoverable");
-            set_flag("Pairable", false, "pairable");
+            if crate::hardware::is_android() {
+                let _ = super::android::close_discoverable();
+            } else {
+                // End discovery without disconnecting an already paired phone.
+                set_flag("Discoverable", false, "discoverable");
+                set_flag("Pairable", false, "pairable");
+            }
             *current = None;
         }
-        if !shutdown || is_source_mode() || !store.with(|s| s.standalone_no_alice) {
+        if crate::hardware::is_android() || !shutdown || is_source_mode() || !store.with(|s| s.standalone_no_alice) {
             return;
         }
         // A phone can connect or the user can renew pairing while the timer fires.

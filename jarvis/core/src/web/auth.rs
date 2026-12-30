@@ -168,6 +168,19 @@ pub async fn require(State(app): State<App>, req: Request, next: Next) -> Respon
 }
 
 pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
+    let want = app.store.with(|s| s.ha_bridge_token.clone());
+    match_bearer(headers, &want)
+}
+
+pub fn valid_pc_sound_bearer(app: &App, headers: &HeaderMap) -> bool {
+    let want = app.store.with(|s| s.pc_sound_key.clone());
+    match_bearer(headers, &want)
+}
+
+fn match_bearer(headers: &HeaderMap, want: &str) -> bool {
+    if want.is_empty() {
+        return false;
+    }
     let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
         return false;
     };
@@ -175,13 +188,22 @@ pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
         return false;
     };
     let tok = tok.trim();
-    if tok.is_empty() {
-        return false;
-    }
-    let want = app.store.with(|s| s.ha_bridge_token.clone());
-    !want.is_empty()
+    !tok.is_empty()
         && want.len() == tok.len()
         && want.bytes().zip(tok.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+pub async fn require_pc_sound(State(app): State<App>, req: Request, next: Next) -> Response {
+    if valid_pc_sound_bearer(&app, req.headers()) {
+        return next.run(req).await;
+    }
+    if !app.store.with(|s| s.password_hash.is_empty()) && logged_in(&app, req.headers()) {
+        return next.run(req).await;
+    }
+    reply(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "Нужен ключ программы «Звук с компьютера» или вход в панель"}),
+    )
 }
 
 pub async fn require_ha_bridge(State(app): State<App>, req: Request, next: Next) -> Response {

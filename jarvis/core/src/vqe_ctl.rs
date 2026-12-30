@@ -153,6 +153,95 @@ fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
 }
 
 #[cfg(target_os = "linux")]
+fn bundled_bio_android_arm64() -> Option<&'static [u8]> {
+    #[cfg(bundled_bio_android_arm64)]
+    {
+        return Some(include_bytes!(env!("JARVIS_BIO_ANDROID_ARM64_PATH")));
+    }
+    #[cfg(not(bundled_bio_android_arm64))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn extract_apk_libs_from(apk: &std::path::Path, dest: &std::path::Path) -> std::io::Result<usize> {
+    const WANT: &[(&str, &str)] = &[
+        ("lib/arm64-v8a/libtflite.so", "libtflite.so"),
+        ("lib/arm64-v8a/libiconv.so", "libiconv.so"),
+    ];
+    let file = std::fs::File::open(apk)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(dest)?;
+    let mut extracted = 0usize;
+    for &(entry_name, out_name) in WANT {
+        let Ok(mut entry) = archive.by_name(entry_name) else {
+            continue;
+        };
+        let target = dest.join(out_name);
+        let expected_size = entry.size();
+        if std::fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == expected_size) {
+            continue;
+        }
+        let tmp = dest.join(format!(".{out_name}.tmp"));
+        let copy_res = (|| -> std::io::Result<()> {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            std::io::copy(&mut entry, &mut out)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                out.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            }
+            out.sync_all()
+        })();
+        if let Err(err) = copy_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644));
+        }
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        extracted += 1;
+    }
+    if extracted > 0 {
+        let _ = jarvis_station::sync_dir(dest);
+    }
+    Ok(extracted)
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_android_quasar_libs(data_dir: &std::path::Path) {
+    if std::path::Path::new("/system/vendor/quasar/libs/libtflite.so").is_file() {
+        return;
+    }
+    const APKS: &[&str] = &[
+        "/system/priv-app/ServicesIosdk/ServicesIosdk.apk",
+        "/product/priv-app/ServicesIosdk/ServicesIosdk.apk",
+        "/system_ext/priv-app/ServicesIosdk/ServicesIosdk.apk",
+        "/vendor/priv-app/ServicesIosdk/ServicesIosdk.apk",
+    ];
+    let Some(apk) = APKS.iter().map(std::path::Path::new).find(|p| p.is_file()) else {
+        return;
+    };
+    let dest = data_dir.join("quasar-libs");
+    match extract_apk_libs_from(apk, &dest) {
+        Ok(n) if n > 0 => log::info!("биометрия: извлечено {n} библиотек TFLite из {} в {}", apk.display(), dest.display()),
+        Ok(_) => {}
+        Err(e) => log::warn!("биометрия: не удалось извлечь библиотеки из {}: {e}", apk.display()),
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: &[u8]) {
     let target = data_dir.join(name);
     let existed = target.is_file();
@@ -204,6 +293,13 @@ pub(crate) fn ensure_jarvisd_sh(data_dir: &std::path::Path) {
 pub fn ensure_station_helpers(data_dir: &std::path::Path) {
     #[cfg(target_os = "linux")]
     {
+        if crate::hardware::is_android() {
+            if let Some(bytes) = bundled_bio_android_arm64() {
+                ensure_helper(data_dir, "jarvis-bio", "android-arm64", bytes);
+            }
+            ensure_android_quasar_libs(data_dir);
+            return;
+        }
         if !data_dir.join("jarvisd.sh").is_file() {
             return;
         }
@@ -291,9 +387,14 @@ pub fn verify_no_alice_ready(data_dir: &std::path::Path) -> Result<(), String> {
 }
 
 pub fn ctl_path() -> std::path::PathBuf {
-    std::env::var_os("JARVIS_VQE_CTL")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CTL_SOCKET))
+    if let Some(p) = std::env::var_os("JARVIS_VQE_CTL") {
+        return std::path::PathBuf::from(p);
+    }
+    let android = std::path::Path::new("/data/local/tmp/jarvisd/vqe.ctl");
+    if !std::path::Path::new(DEFAULT_CTL_SOCKET).exists() && android.exists() {
+        return android.to_path_buf();
+    }
+    std::path::PathBuf::from(DEFAULT_CTL_SOCKET)
 }
 
 pub fn is_standalone_vqe() -> bool {
@@ -337,8 +438,12 @@ fn request(payload: &Value, timeout_ms: u64) -> Result<String, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let reply_path = format!("/tmp/jarvisd/.ctl-reply-{}-{ns}.sock", std::process::id());
-    struct Guard(String);
+    let reply_dir = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("/tmp"));
+    let reply_path = reply_dir.join(format!(".ctl-reply-{}-{ns}.sock", std::process::id()));
+    struct Guard(std::path::PathBuf);
     impl Drop for Guard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
@@ -518,6 +623,9 @@ pub fn spawn_watchdog(
     data_dir: std::path::PathBuf,
     mic: std::sync::Arc<crate::audio::Mic>,
 ) {
+    if crate::hardware::is_android() {
+        return;
+    }
     std::thread::Builder::new()
         .name("vqe-watchdog".into())
         .stack_size(128 * 1024)
@@ -749,6 +857,33 @@ mod tests {
         .unwrap();
         assert!(verify_no_alice_ready_at(&dir, Some("arm64")).is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_apk_libs_is_atomic_and_idempotent() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("jarvis-apk-libs-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let apk = dir.join("ServicesIosdk.apk");
+        let dest = dir.join("quasar-libs");
+        {
+            let file = std::fs::File::create(&apk).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            zw.start_file("lib/arm64-v8a/libtflite.so", opts).unwrap();
+            zw.write_all(b"fake-tflite-so").unwrap();
+            zw.start_file("lib/arm64-v8a/libiconv.so", opts).unwrap();
+            zw.write_all(b"fake-iconv-so").unwrap();
+            zw.start_file("lib/arm64-v8a/libother.so", opts).unwrap();
+            zw.write_all(b"ignore-me").unwrap();
+            zw.finish().unwrap();
+        }
+        assert_eq!(extract_apk_libs_from(&apk, &dest).unwrap(), 2);
+        assert_eq!(std::fs::read(dest.join("libtflite.so")).unwrap(), b"fake-tflite-so");
+        assert_eq!(std::fs::read(dest.join("libiconv.so")).unwrap(), b"fake-iconv-so");
+        assert!(!dest.join("libother.so").exists());
+        assert_eq!(extract_apk_libs_from(&apk, &dest).unwrap(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

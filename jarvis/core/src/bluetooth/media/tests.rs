@@ -213,3 +213,13 @@ fn absolute_volume_is_bound_to_the_playing_sink() {
     assert!(read_remote(&data.replace("uint16 64","uint16 200"), None).unwrap().transport_volume.is_none());
     assert!(read_remote(&data.replace("110b", "110a"), None).is_none());
 }
+
+#[test]
+fn android_dumpsys_poll_is_throttled_unless_forced() {
+    let interval = Duration::from_secs(4);
+    assert!(should_refresh_android(None, interval, false));
+    assert!(!should_refresh_android(Some(Duration::from_millis(500)), interval, false));
+    assert!(!should_refresh_android(Some(Duration::from_millis(3999)), interval, false));
+    assert!(should_refresh_android(Some(interval), interval, false));
+    assert!(should_refresh_android(Some(Duration::from_millis(100)), interval, true));
+}

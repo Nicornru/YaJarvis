@@ -6,6 +6,7 @@ use std::{collections::VecDeque, time::{Duration, Instant}};
 use jarvis_dsp::echo::CaptureStats;
 
 use super::RATE;
+use crate::own_sound::OwnSound;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EchoSummary {
@@ -141,6 +142,150 @@ impl OwnVoice {
             }
         }
         None
+    }
+}
+
+/// Кто звучит поверх ответа: человек или сама колонка. Станция Макс присылает рядом с очищенным микрофоном
+/// сырой. Свой звук прошивка вычитает, а голос человека усиливает, поэтому уровни каналов их различают.
+/// Замер 29.12.2026, сырой к очищенному: ответ колонки 2,2–14, люди в комнате 0,4–1,3.
+#[derive(Default)]
+pub(super) struct NearVoice {
+    /// Остаток пачки короче кадра.
+    rest: Vec<i16>,
+    /// Прошивка вычитает не всегда: сверяем с тем, что колонка играет на самом деле.
+    own: OwnSound,
+    /// Сколько очищенного звука пришло без общей пачки дорожек.
+    missed: usize,
+    /// Уровни сырого канала: очищенный приходит на 100 мс позже него.
+    before: VecDeque<f64>,
+    heard: VecDeque<(Sound, f64)>,
+    /// Реплика уже прервала ответ, и сколько кадров назад в ней был последний громкий звук.
+    said: Option<usize>,
+    /// Человек говорит с колонкой: сколько кадров назад он звучал. Начатую фразу отдаём целиком.
+    phrase: Option<usize>,
+    floor: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Sound {
+    Quiet,
+    /// Прошивка вычла почти всё: это сама колонка.
+    Own,
+    /// Звук из комнаты без голосовых импульсов: согласный, стук, хлопок.
+    Room,
+    Voice,
+}
+
+impl NearVoice {
+    const FRAME: usize = RATE / 50;
+    /// Дорожки в пачке прослойки: очищенная, сырая, свой звук.
+    pub(super) const LANES: usize = 3;
+    /// С запасом на разнобой пачек микрофона (64 мс).
+    const BEFORE: usize = 9;
+    /// Сколько последних кадров решают, чей это звук, и на скольких ищем обращение к нам.
+    const NOW: usize = 6;
+    const PHRASE: usize = 12;
+    /// Пауза между репликами, 0,4 с: до неё та же реплика второй раз не прерывает.
+    const PAUSE: usize = 20;
+    /// Дольше этого, 0,6 с, внутри фразы не молчат.
+    const BREATH: usize = 30;
+    const RATIO: f64 = 1.7;
+    const QUIET: f64 = 60.0;
+
+    /// `lanes` — общая пачка прослойки, `passed` — сколько за это время пришло очищенного звука.
+    pub(super) fn hear(&mut self, lanes: &[i16], passed: usize) {
+        if lanes.is_empty() {
+            // Прослойка замолчала: сравнивать нечего.
+            self.missed += passed;
+            if self.missed > RATE / 4 { *self = Self::default(); }
+            return;
+        }
+        self.missed = 0;
+        self.rest.extend_from_slice(lanes);
+        let ready = self.rest.len() / (Self::FRAME * Self::LANES);
+        for i in 0..ready {
+            let pack = &self.rest[i * Self::FRAME * Self::LANES..][..Self::FRAME * Self::LANES];
+            let lane = |n: usize| pack.iter().skip(n).step_by(Self::LANES).copied().collect::<Vec<i16>>();
+            let (frame, raw, own) = (lane(0), lane(1), lane(2));
+            crate::music_meter::push_live_16k(&own);
+            let frame = &frame[..];
+            if self.before.len() > Self::BEFORE { self.before.pop_front(); }
+            self.before.push_back(rms(&raw));
+            let level = rms(frame);
+            let loudest = self.before.iter().copied().fold(0.0, f64::max);
+            let cancelled = level < Self::QUIET || level * Self::RATIO <= loudest;
+            self.own.hear(frame, &raw, &own, cancelled);
+            let sound = if level < Self::QUIET {
+                Sound::Quiet
+            } else if cancelled || self.own.ours() {
+                Sound::Own
+            } else if voiced(frame) {
+                Sound::Voice
+            } else {
+                Sound::Room
+            };
+            let person = matches!(sound, Sound::Voice | Sound::Room);
+            let loud = person && level >= self.floor;
+            self.phrase = self.phrase.map(|ago| if person { 0 } else { ago + 1 }).filter(|ago| *ago < Self::BREATH);
+            self.said = self.said.map(|ago| if loud { 0 } else { ago + 1 }).filter(|ago| *ago < Self::PAUSE);
+            if self.heard.len() >= Self::PHRASE { self.heard.pop_front(); }
+            self.heard.push_back((sound, level));
+        }
+        self.rest.drain(..ready * Self::FRAME * Self::LANES);
+    }
+
+    /// Сколько отсчётов во всех дорожках пачки приходится на это время.
+    pub(super) fn samples(time: Duration) -> usize {
+        time.as_millis() as usize * (RATE / 1000) * Self::LANES
+    }
+
+    /// Обе дорожки идут, и по ним можно судить, чей это звук.
+    pub(super) fn both(&self) -> bool {
+        !self.heard.is_empty()
+    }
+
+    /// Человек говорит с колонкой прямо сейчас.
+    pub(super) fn speaking(&self) -> bool {
+        self.phrase.is_some()
+    }
+
+    /// С какой громкости голос поверх ответа обращён к колонке. `called` — как громко её позвали.
+    /// Разговор людей в комнате заметно тише: замер 29.12.2026, имя 325, «стоп» до 465, разговор до 255.
+    fn floor(called: f64) -> f64 {
+        (called * 0.7).min(300.0)
+    }
+
+    fn now(&self) -> impl Iterator<Item = &(Sound, f64)> {
+        self.heard.iter().rev().take(Self::NOW)
+    }
+
+    /// Звук поверх ответа не для нас: это сама колонка или голос тише, чем тот, что её позвал.
+    pub(super) fn ignores(&mut self, called: f64) -> bool {
+        let floor = Self::floor(called);
+        if self.verdict() == Some(true) && self.now().any(|(sound, level)| *sound == Sound::Voice && *level >= floor) {
+            self.phrase = Some(0);
+        }
+        self.both() && self.phrase.is_none() && (self.verdict() == Some(false) || self.now().all(|(_, level)| *level < floor))
+    }
+
+    /// Человек обращается к колонке поверх её ответа. Стук громче голоса, но голосовых импульсов в нём нет,
+    /// а в коротком «стоп» их один-два кадра.
+    pub(super) fn interrupts(&mut self, called: f64) -> bool {
+        let floor = Self::floor(called);
+        self.floor = floor;
+        let loud = |wanted: &[Sound]| self.heard.iter().filter(|(sound, level)| *level >= floor && wanted.contains(sound)).count();
+        let hit = self.said.is_none() && loud(&[Sound::Voice, Sound::Room]) >= 3 && loud(&[Sound::Voice]) >= 1;
+        if hit { self.said = Some(0); }
+        hit
+    }
+
+    /// `Some(true)` — человек, `Some(false)` — сама колонка, `None` — тихо или непонятно.
+    pub(super) fn verdict(&self) -> Option<bool> {
+        let count = |wanted: Sound| self.now().filter(|(sound, _)| *sound == wanted).count();
+        let (voice, room, own) = (count(Sound::Voice), count(Sound::Room), count(Sound::Own));
+        if voice >= 1 && voice + room >= 3 && voice + room > own { Some(true) }
+        else if own >= 1 && own >= voice + room { Some(false) }
+        else { None }
     }
 }
 
@@ -433,12 +578,233 @@ impl Withheld {
 
     pub(super) fn clear(&mut self) { self.0.clear(); }
 
+    /// Начало фразы, пока решали, человек ли это: 0,16 с. Человек молчит — придержан был наш же звук.
+    pub(super) fn start(&mut self, near: Option<&NearVoice>) -> Vec<i16> {
+        let mut held = self.take();
+        if !near.is_some_and(NearVoice::speaking) { return Vec::new(); }
+        held.drain(..held.len().saturating_sub(RATE * 160 / 1000));
+        held
+    }
+
     pub(super) fn take(&mut self) -> Vec<i16> { std::mem::take(&mut self.0).into() }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Уровни сняты со Станции Макс: 20 мс очищенного и сырого микрофона, `true` — в кадре слышен голос.
+    fn near(frames: impl IntoIterator<Item = (f64, f64, bool)>) -> NearVoice {
+        let mut near = NearVoice::default();
+        listen(&mut near, frames, |_| {});
+        near
+    }
+
+    fn listen(near: &mut NearVoice, frames: impl IntoIterator<Item = (f64, f64, bool)>, mut each: impl FnMut(&mut NearVoice)) {
+        let mut seed = 1u32;
+        for (n, (clean, raw, voice)) in frames.into_iter().enumerate() {
+            // Голос: основной тон 150 Гц с обертонами, у стука и согласных голосовых импульсов нет.
+            let wave: Vec<f64> = (0..NearVoice::FRAME).map(|i| if voice {
+                let t = (n * NearVoice::FRAME + i) as f64 * 150.0 * std::f64::consts::TAU / RATE as f64;
+                (1..=6).map(|k| (t * k as f64).cos() / k as f64).sum::<f64>() / 0.8635
+            } else {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (f64::from(seed >> 16) / 32_768.0 - 1.0) * 1.732
+            }).collect();
+            let pack: Vec<i16> = wave.iter().flat_map(|v| [(v * clean) as i16, (v * raw) as i16, 0]).collect();
+            near.hear(&pack, NearVoice::FRAME);
+            each(near);
+        }
+    }
+
+    fn said(levels: &[f64], echo: f64) -> Vec<(f64, f64, bool)> {
+        levels.iter().map(|&clean| (clean, echo.max(clean * 0.4), true)).collect()
+    }
+
+    #[test]
+    fn two_microphone_lanes_tell_a_person_from_the_speaker_itself() {
+        let quiet = [(8.0, 17.0, false); 10];
+        assert_eq!(near(quiet).verdict(), None);
+        // Рассказ Макса: сырой 1340, очищенный с усилением до 450.
+        let story = [(320.0, 1340.0, true), (180.0, 893.0, true), (450.0, 976.0, true), (60.0, 761.0, true)];
+        assert_eq!(near(quiet.into_iter().chain(story)).verdict(), Some(false));
+        // Человек в комнате: каналы расходятся на 100 мс.
+        let person = [(9.0, 120.0, true), (9.0, 200.0, true), (9.0, 182.0, true), (9.0, 150.0, true), (9.0, 140.0, true),
+            (240.0, 130.0, true), (446.0, 120.0, true), (380.0, 110.0, true), (300.0, 90.0, true)];
+        assert_eq!(near(quiet.into_iter().chain(person)).verdict(), Some(true));
+        // Человек говорит поверх тихого ответа.
+        let over = said(&[520.0, 480.0, 610.0, 430.0], 320.0);
+        assert_eq!(near(story.into_iter().chain([(9.0, 40.0, true); 12]).chain(over)).verdict(), Some(true));
+    }
+
+    /// Запись 29.12.2026, громкость 80%, эхо до 440: «стоп» поверх рассказа, один голосовой кадр и три глухих.
+    #[test]
+    fn a_short_stop_over_a_loud_reply_interrupts_it() {
+        let stop = [(34.0, 444.0, true), (62.0, 216.0, true), (109.0, 169.0, true), (358.0, 184.0, true),
+            (415.0, 227.0, false), (363.0, 317.0, false), (267.0, 311.0, false), (171.0, 417.0, true)];
+        let mut heard = near(stop);
+        assert!(heard.interrupts(274.0));
+        assert!(!heard.interrupts(274.0), "одно «стоп» прерывает один раз");
+    }
+
+    /// 29.12.2026: разбор отстал на 2 с. Дорожки брали самые свежие, там уже тишина, и вопрос «Почему небо
+    /// голубое?» считался разговором не с нами.
+    #[test]
+    fn a_question_is_heard_when_the_work_is_two_seconds_late() {
+        let chunk = NearVoice::FRAME / 2;
+        let loud = |ms: usize| (200..1200).contains(&ms);
+        let lanes: Vec<i16> = (0..3200 * RATE / 1000).flat_map(|i| {
+            let t = i as f64 * 150.0 * std::f64::consts::TAU / RATE as f64;
+            let v = (1..=6).map(|k| (t * k as f64).cos() / k as f64).sum::<f64>() / 0.8635;
+            let (clean, raw) = if loud(i * 1000 / RATE) { (600.0, 240.0) } else { (9.0, 30.0) };
+            [(v * clean) as i16, (v * raw) as i16, 0]
+        }).collect();
+        // Сколько кадров вопроса прошло к модели. `aligned` — дорожки берут за то же время, что и звук.
+        let passed = |aligned: bool| {
+            let raw = crate::audio::RawMicBuf::new(RATE * 4 * NearVoice::LANES);
+            let (mut near, mut cursor, mut arrived, mut passed) = (NearVoice::default(), 0, 0, 0);
+            for ms in (0..3200).step_by(10) {
+                // Отставание 2 с: к разбору этого кадра на две секунды больше уже пришло.
+                let come = lanes.len().min((ms + 10 + 2000) * RATE / 1000 * NearVoice::LANES);
+                raw.push(&lanes[arrived..come]);
+                let behind = come / NearVoice::LANES * 1000 / RATE - (ms + 10);
+                arrived = come;
+                let mut fresh = Vec::new();
+                raw.take_older(&mut cursor, &mut fresh, if aligned { NearVoice::samples(Duration::from_millis(behind as u64)) } else { 0 });
+                near.hear(&fresh, chunk);
+                passed += usize::from(loud(ms) && !near.ignores(325.0));
+            }
+            passed
+        };
+        assert!(passed(true) >= 90, "вопрос прошёл не весь: {} из 100", passed(true));
+        assert!(passed(false) < 30, "проверка не ловит саму ошибку: {}", passed(false));
+    }
+
+    /// 29.12.2026: Паша говорил поверх музыки, и одна фраза прервала ответ пятнадцать раз за секунду.
+    #[test]
+    fn a_long_phrase_interrupts_once() {
+        let mut heard = near([(9.0, 30.0, true); 4]);
+        let mut phrase = |pause: usize| {
+            let mut hits = 0;
+            let frames = [(900.0, 300.0, true); 40].into_iter().chain(vec![(9.0, 30.0, true); pause]);
+            listen(&mut heard, frames, |near| hits += usize::from(near.interrupts(274.0)));
+            hits
+        };
+        assert_eq!(phrase(5), 1);
+        assert_eq!(phrase(25), 0, "пауза внутри фразы");
+        assert_eq!(phrase(25), 1, "новая фраза прерывает снова");
+    }
+
+    /// Та же запись: стук рядом с колонкой впятеро громче голоса, ответ из-за него обрывался.
+    #[test]
+    fn a_knock_does_not_interrupt() {
+        let knock = [(33.0, 254.0, true), (1651.0, 293.0, false), (1682.0, 300.0, false), (858.0, 295.0, false), (521.0, 329.0, false), (371.0, 195.0, false)];
+        assert!(!near(knock).interrupts(274.0));
+    }
+
+    /// Люди переговариваются в комнате, пока Макс рассказывает: рассказ обрывался.
+    #[test]
+    fn talk_in_the_room_is_quieter_than_the_one_who_called() {
+        let called = 325.0;
+        let room = [54.0, 59.0, 40.0, 75.0, 102.0, 181.0, 255.0, 238.0, 153.0, 120.0, 84.0, 104.0];
+        let mut talk = near(said(&room, 30.0));
+        assert_eq!(talk.verdict(), Some(true), "это человек");
+        assert!(!talk.interrupts(called), "но говорит не с колонкой");
+        assert!(near(said(&room[..6], 30.0)).ignores(called), "и нейросети его не отдаём");
+        // Позвали шёпотом: дальше тоже слушаем шёпот. Позвали в упор: с двух метров всё равно слышно.
+        assert!(near(said(&room, 30.0)).interrupts(90.0));
+        assert!(near(said(&[129.0, 225.0, 239.0, 442.0, 465.0, 351.0], 120.0)).interrupts(4000.0));
+        // Себя колонка не слушает при любой громкости.
+        let mut own = near([(600.0, 2400.0, true); 6]);
+        assert!(own.ignores(called) && !own.interrupts(called));
+        // Позвали кнопкой: сравнить не с чем, решает только то, чей это голос.
+        assert!(near(said(&room, 30.0)).interrupts(0.0));
+    }
+
+    /// 29.12.2026: под музыку из фразы «включи режим диджея» вырезались тихие слоги, и нейросеть слышала другое.
+    #[test]
+    fn a_phrase_over_music_is_heard_whole() {
+        let music = [(15.0, 130.0, true); 20];
+        let words = [(420.0, 180.0, true), (310.0, 150.0, true), (90.0, 130.0, true), (70.0, 130.0, false), (30.0, 130.0, true), (25.0, 130.0, true)];
+        let mut heard = near(music);
+        assert!(heard.ignores(274.0) && near([(70.0, 400.0, true); 20]).ignores(0.0), "саму музыку не отдаём");
+        let mut lost = Vec::new();
+        let frames = words.into_iter().flat_map(|word| [word; 5]).cycle().take(120);
+        listen(&mut heard, frames, |near| lost.push(near.ignores(274.0)));
+        assert!(!lost.contains(&true), "{lost:?}");
+        // Договорил: через 0,6 с снова только музыка.
+        let mut after = Vec::new();
+        listen(&mut heard, [(15.0, 130.0, true); 40], |near| after.push(near.ignores(274.0)));
+        assert!(!after[10] && after[39]);
+        // Ответа нет, играет только музыка: тихую фразу тоже слушаем.
+        assert!(!near(music.into_iter().chain([(150.0, 100.0, true); 6])).ignores(0.0));
+    }
+
+    #[test]
+    fn a_silent_shim_never_accuses_anyone() {
+        let mut near = near([(300.0, 900.0, true); 10]);
+        assert_eq!(near.verdict(), Some(false));
+        for _ in 0..3 { near.hear(&[], 1024); }
+        assert!(near.both(), "пачка опоздала, а не пропала");
+        for _ in 0..3 { near.hear(&[], 1024); }
+        assert_eq!(near.verdict(), None);
+        assert!(!near.both() && !near.ignores(300.0), "дорожек нет: решает прежний детектор");
+        // Пачки любой длины складываются в кадры.
+        for n in [1, 100, 7, 960, 3, 480, 960, 960] { near.hear(&vec![0; n], 320); }
+        assert_eq!(near.heard.len(), 3);
+    }
+
+    /// 29.12.2026: прошивка на секунду перестала вычитать, и рассказ Макса оборвал сам себя.
+    #[test]
+    fn a_failed_echo_canceller_does_not_turn_our_voice_into_a_person() {
+        // Свой звук приходит в сырую дорожку с ослаблением 0,05, в очищенную через 98 мс без вычитания.
+        use crate::own_sound::tests::{PERSON, STATION, voice};
+        let seconds = 6;
+        let own: Vec<f64> = (0..RATE * seconds).map(|i| f64::from(voice(i, STATION, 6000.0))).collect();
+        let person: Vec<f64> = (0..RATE * seconds).map(|i| f64::from(voice(i + 5000, PERSON, 400.0))).collect();
+        let play = |cancelled: bool, talks: std::ops::Range<usize>, loud: f64| {
+            let mut near = NearVoice::default();
+            let (mut hits, mut person_frames) = (0, 0);
+            for frame in 0..RATE * seconds / NearVoice::FRAME {
+                let pack: Vec<i16> = (frame * NearVoice::FRAME..(frame + 1) * NearVoice::FRAME).flat_map(|i| {
+                    let said = |i: usize| if talks.contains(&i) { person[i] * loud } else { 0.0 };
+                    let raw = |i: usize| own[i] * 0.05 + said(i);
+                    let late = i.checked_sub(1571).map_or(0.0, |i| (if cancelled { said(i) } else { raw(i) }) * 2.4);
+                    [late as i16, raw(i) as i16, own[i] as i16]
+                }).collect();
+                near.hear(&pack, NearVoice::FRAME);
+                hits += usize::from(near.interrupts(60.0));
+                person_frames += usize::from(near.verdict() == Some(true));
+            }
+            (hits, person_frames)
+        };
+        assert_eq!(play(false, 0..0, 1.0).0, 0, "сами себя не перебиваем");
+        assert!(play(false, 0..0, 1.0).1 < 5);
+        let (hits, frames) = play(true, RATE * 3..RATE * 5, 1.0);
+        assert!(hits >= 1 && frames > 40, "человека поверх ответа слышим: {hits}, {frames}");
+        assert!(play(false, RATE * 3..RATE * 5, 3.0).0 >= 1, "пока прошивка сбоит, слышим того, кто громче колонки");
+    }
+
+    /// 29.12.2026: колонка приняла своё «Да?» за вопрос и ответила «Чего „да“?».
+    #[test]
+    fn our_own_tail_is_not_the_start_of_a_phrase() {
+        let cue = [(12.0, 158.0, true), (49.0, 333.0, true), (90.0, 333.0, true), (80.0, 300.0, true), (70.0, 200.0, true), (62.0, 190.0, true)];
+        let mut heard = near(cue);
+        let mut held = Withheld::default();
+        assert!(heard.ignores(0.0));
+        held.push(&[7; 4000]);
+        // Отклик кончился, человек молчит.
+        listen(&mut heard, [(12.0, 22.0, true); 10], |_| {});
+        assert!(!heard.ignores(0.0) && held.start(Some(&heard)).is_empty(), "хвост отклика не отдаём");
+        // Человек заговорил: возвращаем только само начало.
+        let mut heard = near(cue);
+        held.push(&[7; 4000]);
+        listen(&mut heard, [(280.0, 120.0, true); 6], |near| { near.ignores(0.0); });
+        assert_eq!(held.start(Some(&heard)).len(), 2560);
+        assert!(held.start(Some(&heard)).is_empty(), "один раз");
+        held.push(&[7; 4000]);
+        assert!(held.start(None).is_empty(), "на других колонках всё по-прежнему");
+    }
 
     #[test]
     fn withheld_speech_keeps_the_latest_samples_once() {

@@ -62,19 +62,33 @@ fn can_start_adb() -> bool {
         .all(|p| FsPath::new(p).is_file())
 }
 
+fn find_bin(candidates: &[&'static str], exists: impl Fn(&str) -> bool) -> Option<&'static str> {
+    candidates.iter().copied().find(|p| exists(p))
+}
+
 fn firewall() -> Option<Vec<&'static str>> {
     if !cfg!(target_os = "linux") || crate::hardware::station_model().id == "unknown" {
         return None;
     }
-    let programs = if FsPath::new("/proc/net/tcp6").is_file() {
-        &["/usr/sbin/iptables", "/usr/sbin/ip6tables"][..]
+    let exists = |p: &str| FsPath::new(p).is_file();
+    let v4 = find_bin(&["/usr/sbin/iptables", "/system/bin/iptables", "/bin/iptables"], exists)?;
+    if FsPath::new("/proc/net/tcp6").is_file() {
+        let v6 = find_bin(&["/usr/sbin/ip6tables", "/system/bin/ip6tables", "/bin/ip6tables"], exists)?;
+        Some(vec![v4, v6])
     } else {
-        &["/usr/sbin/iptables"][..]
-    };
-    programs
-        .iter()
-        .all(|p| FsPath::new(p).is_file())
-        .then(|| programs.to_vec())
+        Some(vec![v4])
+    }
+}
+
+fn firewall_target(is_android: bool) -> &'static str {
+    if is_android { "DROP" } else { "REJECT" }
+}
+
+fn check_missing_rule(code: Option<i32>, stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    code == Some(1)
+        && !lower.contains("no chain/target/match")
+        && !lower.contains("couldn't load target")
 }
 
 async fn command(program: &str, args: &[&str]) -> io::Result<std::process::ExitStatus> {
@@ -86,8 +100,18 @@ async fn command(program: &str, args: &[&str]) -> io::Result<std::process::ExitS
     tokio::time::timeout(Duration::from_secs(4), cmd.status()).await?
 }
 
+async fn command_output(program: &str, args: &[&str]) -> io::Result<std::process::Output> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    tokio::time::timeout(Duration::from_secs(4), cmd.output()).await?
+}
+
 async fn rule(program: &str, service: Service, op: &str) -> io::Result<bool> {
     let port = service.port().to_string();
+    let target = firewall_target(crate::hardware::is_android());
     let mut args = vec!["-w", "2", op, "INPUT"];
     if op == "-I" {
         args.push("1");
@@ -105,15 +129,21 @@ async fn rule(program: &str, service: Service, op: &str) -> io::Result<bool> {
         "--comment",
         "yajarvis-lan-access",
         "-j",
-        "REJECT",
+        target,
     ]);
-    let status = command(program, &args).await?;
-    if status.success() {
+    let out = command_output(program, &args).await?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
         Ok(true)
-    } else if op == "-C" && status.code() == Some(1) {
+    } else if op == "-C" && check_missing_rule(out.status.code(), &stderr) {
         Ok(false)
     } else {
-        Err(io::Error::other(format!("{program}: {status}")))
+        let msg = stderr.trim();
+        if msg.is_empty() {
+            Err(io::Error::other(format!("{program}: {}", out.status)))
+        } else {
+            Err(io::Error::other(format!("{program}: {}: {msg}", out.status)))
+        }
     }
 }
 
@@ -316,5 +346,31 @@ mod tests {
         ));
         assert!(!port_listening(&table("00000000", "01"), 5555));
         assert!(!port_listening(&table("00000000", "0A"), 2222));
+    }
+
+    #[test]
+    fn finds_android_and_buildroot_firewall_paths() {
+        assert_eq!(
+            find_bin(&["/usr/sbin/iptables", "/system/bin/iptables", "/bin/iptables"], |p| p == "/bin/iptables"),
+            Some("/bin/iptables")
+        );
+        assert_eq!(
+            find_bin(&["/usr/sbin/iptables", "/system/bin/iptables", "/bin/iptables"], |p| p == "/usr/sbin/iptables"),
+            Some("/usr/sbin/iptables")
+        );
+        assert_eq!(
+            find_bin(&["/usr/sbin/iptables", "/system/bin/iptables", "/bin/iptables"], |_| false),
+            None
+        );
+    }
+
+    #[test]
+    fn android_uses_drop_and_does_not_hide_missing_target() {
+        assert_eq!(firewall_target(true), "DROP");
+        assert_eq!(firewall_target(false), "REJECT");
+        assert!(check_missing_rule(Some(1), "iptables: Bad rule (does a matching rule exist in that chain?)."));
+        assert!(!check_missing_rule(Some(1), "iptables: No chain/target/match by that name."));
+        assert!(!check_missing_rule(Some(1), "ip6tables v1.6.1: Couldn't load target `REJECT':No such file or directory"));
+        assert!(!check_missing_rule(Some(2), ""));
     }
 }

@@ -134,7 +134,7 @@
     <h2 id="bt-title">Bluetooth</h2>
   </div>
   <div class="sec-b">
-    {#if bt?.supported}
+    {#if bt?.supported && bt?.supports_source !== false}
       <div class="f">
         <label for="bt-mode">Режим работы</label>
         <div class="seg" id="bt-mode" role="tablist" aria-label="Режим Bluetooth">
@@ -192,6 +192,28 @@
             oninput={() => { nameTouched = true; }} onchange={rename} onkeydown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}>
           <small>Так колонку увидит телефон.</small>
         </div>
+        {#if bt.supports_source === false && devices.length}
+          <div class="bt-subhead">Сопряжённые устройства</div>
+          <div class="bt-list">
+            {#each devices as dev (dev.mac)}
+              {@const isRemote = /yandex remote/i.test(dev.name || "")}
+              <div class={["bt-dev", { on: !!dev.connected }]}>
+                <div class="bt-dev-info">
+                  <b>{dev.name || dev.mac}</b>
+                  <small>{dev.mac}{isRemote ? " · пульт" : ""}{dev.connected ? " · подключено" : dev.paired ? " · сопряжено" : ""}{dev.connected && dev.mac === bt.active_mac && bt.active_codec ? ` · ${bt.active_codec}` : ""}</small>
+                </div>
+                <div class="bt-dev-acts">
+                  {#if dev.connected}
+                    <button type="button" class="btn sm" disabled={busy} onclick={() => act("disconnect", { mac: dev.mac })}>Отключить</button>
+                  {/if}
+                  {#if !isRemote}
+                    <button type="button" class="btn sm ghost" disabled={busy} onclick={() => act("forget", { mac: dev.mac })}>Забыть</button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
       {/if}
     {:else if bt?.supported}
       <div class="f">

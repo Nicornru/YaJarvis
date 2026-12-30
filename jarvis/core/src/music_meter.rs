@@ -96,9 +96,92 @@ fn detect_mixer() -> Option<Mixer> {
     None
 }
 
-/// Спектр доступен на всех моделях с проверенным буфером ALSA dmix (read-only).
+/// Спектр доступен на всех моделях с проверенным буфером ALSA dmix (read-only)
+/// либо на Станции Макс (через копию собственного звука 16 кГц из `near_mic.sock`).
 pub fn model_supported() -> bool {
-    cfg!(target_os = "linux") && (known_model_mixer().is_some() || detect_mixer().is_some())
+    crate::hardware::station_model().id == "max"
+        || (cfg!(target_os = "linux") && (known_model_mixer().is_some() || detect_mixer().is_some()))
+}
+
+const LIVE16_RATE: f64 = 16_000.0;
+const LIVE16_N: usize = 512;
+const LIVE16_HIGH_HZ: f64 = 7_600.0;
+const LIVE16_AUDIBLE_THRESHOLD: i16 = 12;
+const LIVE16_FRESH: Duration = Duration::from_millis(250);
+const LIVE16_AUDIBLE_HOLD: Duration = Duration::from_millis(1000);
+
+struct Live16k {
+    ring: [f32; LIVE16_N],
+    pos: usize,
+    filled: usize,
+    last_at: Option<Instant>,
+    last_audible: Option<Instant>,
+}
+
+impl Default for Live16k {
+    fn default() -> Self {
+        Self {
+            ring: [0.0; LIVE16_N],
+            pos: 0,
+            filled: 0,
+            last_at: None,
+            last_audible: None,
+        }
+    }
+}
+
+static LIVE16: std::sync::Mutex<Option<Live16k>> = std::sync::Mutex::new(None);
+
+/// Добавляет 16 кГц копию собственного звука колонки (Макс, `near_mic.sock` канал 2) в кольцевой буфер спектра.
+pub fn push_live_16k(pcm: &[i16]) {
+    if pcm.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    let mut loud = false;
+    let mut guard = LIVE16.lock().unwrap_or_else(|p| p.into_inner());
+    let st = guard.get_or_insert_with(Live16k::default);
+    for &s in pcm {
+        if !loud && s.saturating_abs() >= LIVE16_AUDIBLE_THRESHOLD {
+            loud = true;
+        }
+        st.ring[st.pos] = f32::from(s) / 32768.0;
+        st.pos = (st.pos + 1) % LIVE16_N;
+        if st.filled < LIVE16_N {
+            st.filled += 1;
+        }
+    }
+    st.last_at = Some(now);
+    if loud {
+        st.last_audible = Some(now);
+    }
+}
+
+/// Звучала ли колонка в последнюю секунду по 16 кГц копии (Алиса, Музыка, YouTube, BT, ПК).
+pub fn live_16k_audible() -> bool {
+    let guard = LIVE16.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(st) = guard.as_ref() else { return false };
+    st.last_audible.is_some_and(|at| at.elapsed() < LIVE16_AUDIBLE_HOLD)
+}
+
+fn capture_live_16k() -> Option<[f64; BANDS]> {
+    let mut buf = [0.0f32; LIVE16_N];
+    {
+        let guard = LIVE16.lock().unwrap_or_else(|p| p.into_inner());
+        let st = guard.as_ref()?;
+        if st.filled < LIVE16_N || st.last_at.is_none_or(|at| at.elapsed() > LIVE16_FRESH) {
+            return None;
+        }
+        for (i, dst) in buf.iter_mut().enumerate() {
+            *dst = st.ring[(st.pos + i) % LIVE16_N];
+        }
+    }
+    Some(band_power_16k(&buf))
+}
+
+#[cfg(test)]
+fn reset_live_16k() {
+    *LIVE16.lock().unwrap_or_else(|p| p.into_inner()) = None;
 }
 
 /// Идёт ли сейчас воспроизведение в ALSA dmix (работает для любых источников, включая Алису и BT).
@@ -145,6 +228,7 @@ pub struct Sound {
 }
 
 struct Tables {
+    n: usize,
     window: Vec<f32>,
     cos: Vec<f32>,
     sin: Vec<f32>,
@@ -161,24 +245,35 @@ fn tables_for(rate: f64) -> &'static Tables {
     }
 }
 
+fn tables_16k() -> &'static Tables {
+    static T16: OnceLock<Tables> = OnceLock::new();
+    T16.get_or_init(|| build_tables_n(LIVE16_RATE, LIVE16_N, LIVE16_HIGH_HZ))
+}
+
 fn tables() -> &'static Tables {
     tables_for(MIDI.rate)
 }
 
 fn build_tables(rate: f64) -> Tables {
-    let window = (0..N).map(|i| (0.5 - 0.5 * (2.0 * PI * i as f64 / N as f64).cos()) as f32).collect();
-    let cos = (0..N / 2).map(|i| (2.0 * PI * i as f64 / N as f64).cos() as f32).collect();
-    let sin = (0..N / 2).map(|i| (-2.0 * PI * i as f64 / N as f64).sin() as f32).collect();
-    let hz = rate / N as f64;
+    build_tables_n(rate, N, HIGH_HZ)
+}
+
+fn build_tables_n(rate: f64, n: usize, high_hz: f64) -> Tables {
+    let window = (0..n).map(|i| (0.5 - 0.5 * (2.0 * PI * i as f64 / n as f64).cos()) as f32).collect();
+    let cos = (0..n / 2).map(|i| (2.0 * PI * i as f64 / n as f64).cos() as f32).collect();
+    let sin = (0..n / 2).map(|i| (-2.0 * PI * i as f64 / n as f64).sin() as f32).collect();
+    let hz = rate / n as f64;
     let mut bins = [(0, 0); BANDS];
     let mut next = 1;
     for (b, range) in bins.iter_mut().enumerate() {
-        let top = LOW_HZ * (HIGH_HZ / LOW_HZ).powf((b + 1) as f64 / BANDS as f64);
-        let end = ((top / hz).round() as usize).max(next + 1).min(N / 2);
-        *range = (next, end);
-        next = end;
+        let top = LOW_HZ * (high_hz / LOW_HZ).powf((b + 1) as f64 / BANDS as f64);
+        let max_end = n / 2;
+        let end = ((top / hz).round() as usize).max(next + 1).min(max_end);
+        let start = next.min(max_end.saturating_sub(1));
+        *range = (start, end.max(start + 1).min(max_end));
+        next = range.1;
     }
-    Tables { window, cos, sin, bins }
+    Tables { n, window, cos, sin, bins }
 }
 
 /// Быстрое преобразование Фурье на месте (радикс-2, N = 2048).
@@ -224,12 +319,17 @@ fn band_power_at(samples: &[f32], rate: f64) -> [f64; BANDS] {
     band_power_with_tables(samples, tables_for(rate))
 }
 
+pub fn band_power_16k(samples: &[f32]) -> [f64; BANDS] {
+    band_power_with_tables(samples, tables_16k())
+}
+
 fn band_power_with_tables(samples: &[f32], t: &Tables) -> [f64; BANDS] {
+    let n = t.n;
     let mut re: Vec<f32> = samples.iter().zip(&t.window).map(|(s, w)| s * w).collect();
-    re.resize(N, 0.0);
-    let mut im = vec![0.0f32; N];
+    re.resize(n, 0.0);
+    let mut im = vec![0.0f32; n];
     fft_with_tables(&mut re, &mut im, t);
-    let norm = (N as f64 / 4.0).powi(2);
+    let norm = (n as f64 / 4.0).powi(2);
     std::array::from_fn(|b| {
         let (from, to) = t.bins[b];
         let sum: f64 = (from..to).map(|k| f64::from(re[k] * re[k] + im[k] * im[k])).sum();
@@ -339,7 +439,11 @@ impl Meter {
         let dt = self.last.replace(now).map_or(1.0 / 60.0, |last| {
             now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.1)
         });
-        let power = capture(&mut self.samples, orion).map(|m| band_power_at(&self.samples, m.rate));
+        let power = if crate::hardware::station_model().id == "max" {
+            capture_live_16k()
+        } else {
+            capture(&mut self.samples, orion).map(|m| band_power_at(&self.samples, m.rate))
+        };
         let power = if orion { self.orion_delay.push(now, power) } else { power };
         self.step(power, dt)
     }
@@ -823,5 +927,50 @@ mod tests {
             s = m.step(Some(band_power(&tone(7000.0, 0.4))), 1.0 / 60.0);
         }
         assert!(s.tone > low + 0.3, "{low} → {}", s.tone);
+    }
+
+    #[test]
+    fn live_16k_bins_cover_spectrum_without_gaps_and_detect_tones() {
+        let t = tables_16k();
+        assert_eq!(t.n, LIVE16_N);
+        assert_eq!(t.bins[0].0, 1);
+        for pair in t.bins.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+            assert!(pair[0].1 > pair[0].0);
+        }
+        assert!(t.bins[BANDS - 1].1 <= LIVE16_N / 2);
+        let tone16 = |hz: f64, amp: f64| -> Vec<f32> {
+            (0..LIVE16_N)
+                .map(|i| (amp * (2.0 * PI * hz * i as f64 / LIVE16_RATE).sin()) as f32)
+                .collect()
+        };
+        let lo = band_power_16k(&tone16(80.0, 0.5));
+        let mid = band_power_16k(&tone16(1000.0, 0.5));
+        let hi = band_power_16k(&tone16(5500.0, 0.5));
+        let peak = |p: &[f64; BANDS]| (0..BANDS).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap();
+        assert!(peak(&lo) <= 2, "80 Hz peaked at {}", peak(&lo));
+        assert!((5..=8).contains(&peak(&mid)), "1000 Hz peaked at {}", peak(&mid));
+        assert!(peak(&hi) >= 9, "5500 Hz peaked at {}", peak(&hi));
+    }
+
+    #[test]
+    fn push_live_16k_tracks_audibility_and_computes_power() {
+        reset_live_16k();
+        assert!(!live_16k_audible());
+        assert!(capture_live_16k().is_none());
+        push_live_16k(&vec![0i16; LIVE16_N]);
+        assert!(!live_16k_audible());
+        let quiet = capture_live_16k().expect("buffer filled");
+        assert!(quiet.iter().all(|&v| v == 0.0));
+        let wave: Vec<i16> = (0..LIVE16_N)
+            .map(|i| (12_000.0 * (2.0 * PI * 1000.0 * i as f64 / LIVE16_RATE).sin()) as i16)
+            .collect();
+        push_live_16k(&wave);
+        assert!(live_16k_audible());
+        let p = capture_live_16k().expect("power available");
+        let loudest = (0..BANDS).max_by(|&a, &b| p[a].total_cmp(&p[b])).unwrap();
+        assert!((5..=8).contains(&loudest), "1000 Hz peaked at {loudest}");
+        assert!(p[loudest] > 0.01);
+        reset_live_16k();
     }
 }

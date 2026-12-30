@@ -82,6 +82,31 @@ impl Default for VoiceOptions {
     }
 }
 
+/// Микрофон отдаёт звук пачками, а в облако он уходит каждые 40 мс. Опоздавшую пачку ждём, иначе тишина встанет
+/// прямо внутрь слова. Микрофон молчит дольше — шлём тишину, чтобы сервер не решил, что связь пропала.
+struct MicPace {
+    missed: usize,
+}
+
+impl MicPace {
+    /// 0,2 с.
+    const PATIENCE: usize = 5;
+
+    fn new() -> Self {
+        Self { missed: Self::PATIENCE }
+    }
+
+    fn next(&mut self, pending: &mut Vec<i16>, limit: usize, tick: usize) -> Option<Vec<i16>> {
+        let pcm = take_mic(pending, limit);
+        if !pcm.is_empty() {
+            self.missed = 0;
+            return Some(pcm);
+        }
+        self.missed += 1;
+        (self.missed >= Self::PATIENCE).then(|| vec![0; tick])
+    }
+}
+
 fn max_samples_per_tick(provider_id: &str, samples_per_tick: usize) -> usize {
     if provider_id == "openai" {
         // OpenAI Realtime rejects append bursts faster than 1.2x real time.
@@ -146,7 +171,7 @@ pub struct Voice {
 }
 
 /// Предел усиления тихого голоса для Gemini: выше поднимается уже шум комнаты.
-const GEMINI_MIC_GAIN: f32 = 10.0;
+pub(crate) const GEMINI_MIC_GAIN: f32 = 10.0;
 /// То же, пока звучит ответ и новая фраза не подтверждена: остаток эха не должен её начать.
 pub(crate) const GEMINI_GAIN_OVER_REPLY: f32 = 2.0;
 
@@ -880,6 +905,7 @@ impl Voice {
         let _music_guard = MusicLoadGuard { tools: tools.clone(), pending: music_loading.clone(), who: self.id.clone() };
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pace = MicPace::new();
         let mut handles = std::collections::HashMap::<String, RunningTool>::new();
         let mut seen = std::collections::HashSet::new();
         let mut pending_calls = Vec::<Value>::new();
@@ -994,10 +1020,7 @@ impl Voice {
                 },
                 _ = interval.tick(), if started && (!gemini || tools.is_some() || self.prompt_access.is_some()) => {
                     self.check_prompt_access()?;
-                    let mut pcm = take_mic(&mut self.pending.lock().unwrap(), max_samples_per_tick);
-                    if pcm.is_empty() {
-                        pcm.resize(SAMPLES_PER_TICK, 0);
-                    }
+                    let Some(mut pcm) = pace.next(&mut self.pending.lock().unwrap(), max_samples_per_tick, SAMPLES_PER_TICK) else { continue };
                     let has_signal = pcm.iter().any(|&s| s != 0);
                     self.dialog.sent_audio(&pcm);
                     if diag.input_rate == 24_000 {
@@ -1132,6 +1155,7 @@ impl Voice {
                         // transcript arrives can swallow the next short reply entirely.
                         if gemini {
                             self.finish_gemini_audio();
+                            gemini_calls.seal();
                         } else {
                             self.dialog.mute();
                         }
@@ -1196,6 +1220,7 @@ impl Voice {
                             }
                         }
                         if content["turnComplete"].as_bool() == Some(true) {
+                            gemini_calls.seal();
                             gemini_turn_interrupted |= self.finish_gemini_audio();
                             let has_wire_tool_calls = event
                                 .pointer("/toolCall/functionCalls")
@@ -1382,7 +1407,10 @@ impl Voice {
                         }
                         handles.insert(call_id, RunningTool { response: response_id, abort: handle, _cancel: cancel });
                     }
-                    gemini_calls.register(group);
+                    if gemini {
+                        let batch_turn = self.dialog.user_turn_snapshot().turn_id;
+                        gemini_calls.register(batch_turn, group);
+                    }
                     if speaking && ["session.output_audio.done", "response.done"].contains(&kind) {
                         speaking = false;
                     }
@@ -1455,12 +1483,19 @@ struct RunningTool {
     _cancel: tokio::sync::oneshot::Sender<()>,
 }
 
-// Gemini speaks after a tool response. Reply once per server toolCall, keeping
-// siblings together but never blocking a later turn behind a slow earlier call.
-// Each nonempty pending group has at least one outstanding task (limit 16).
+// Gemini speaks after a tool response. Reply once per turn, merging separate
+// toolCall frames from the same turn while never blocking a later turn behind
+// a slow earlier call. Each nonempty pending group has at least one outstanding
+// task (limit 16).
 #[derive(Default)]
 struct GeminiCalls {
-    groups: Vec<Vec<GeminiCall>>,
+    groups: Vec<GeminiGroup>,
+}
+
+struct GeminiGroup {
+    turn_id: i64,
+    sealed: bool,
+    calls: Vec<GeminiCall>,
 }
 
 struct GeminiCall {
@@ -1469,28 +1504,49 @@ struct GeminiCall {
 }
 
 impl GeminiCalls {
-    fn register(&mut self, ids: Vec<String>) {
-        if !ids.is_empty() {
-            self.groups.push(ids.into_iter().map(|id| GeminiCall { id, reply: None }).collect());
+    fn register(&mut self, turn_id: i64, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let incoming = ids.into_iter().map(|id| GeminiCall { id, reply: None });
+        if let Some(group) = self.groups.iter_mut().find(|g| {
+            !g.sealed && (g.turn_id == turn_id || (turn_id != 0 && g.turn_id == 0))
+        }) {
+            if group.turn_id == 0 {
+                group.turn_id = turn_id;
+            }
+            group.calls.extend(incoming);
+        } else {
+            self.groups.push(GeminiGroup {
+                turn_id,
+                sealed: false,
+                calls: incoming.collect(),
+            });
+        }
+    }
+
+    fn seal(&mut self) {
+        for group in &mut self.groups {
+            group.sealed = true;
         }
     }
 
     fn complete(&mut self, reply: Value) {
-        if let Some(call) = self.groups.iter_mut().flatten().find(|call| reply["id"] == call.id) {
+        if let Some(call) = self.groups.iter_mut().flat_map(|g| g.calls.iter_mut()).find(|call| reply["id"] == call.id) {
             call.reply = Some(reply);
         }
     }
 
     fn cancel(&mut self, ids: &[Value]) {
         self.groups.retain_mut(|group| {
-            group.retain(|call| !ids.iter().any(|id| id.as_str() == Some(call.id.as_str())));
-            !group.is_empty()
+            group.calls.retain(|call| !ids.iter().any(|id| id.as_str() == Some(call.id.as_str())));
+            !group.calls.is_empty()
         });
     }
 
     fn take_ready(&mut self) -> Option<Value> {
-        let i = self.groups.iter().position(|g| g.iter().all(|c| c.reply.is_some()))?;
-        let replies: Vec<_> = self.groups.remove(i).into_iter().filter_map(|c| c.reply).collect();
+        let i = self.groups.iter().position(|g| g.calls.iter().all(|c| c.reply.is_some()))?;
+        let replies: Vec<_> = self.groups.remove(i).calls.into_iter().filter_map(|c| c.reply).collect();
         Some(json!({"toolResponse":{"functionResponses":replies}}))
     }
 
@@ -1863,6 +1919,31 @@ mod tests {
         assert!(unknown.contains("нет") && !unknown.contains("Поиск"), "{unknown}");
     }
 
+    /// Станция Макс отдаёт звук по 64 мс, шлём каждые 40: раньше в пустой шаг внутрь слова вставала тишина.
+    #[test]
+    fn speech_that_comes_in_bursts_is_sent_without_holes() {
+        let (tick, limit) = (640, 640 * 4);
+        let (mut pace, mut pending, mut sent, mut spoken) = (MicPace::new(), Vec::new(), Vec::new(), Vec::new());
+        assert_eq!(pace.next(&mut pending, limit, tick), Some(vec![0; tick]), "до первого звука шлём тишину сразу");
+        for ms in (0..4000).step_by(8) {
+            if ms % 64 == 0 {
+                let burst: Vec<i16> = (0..1024).map(|n| ((spoken.len() + n) % 30_000 + 1) as i16).collect();
+                spoken.extend_from_slice(&burst);
+                pending.extend(burst);
+            }
+            if ms % 40 == 0 { sent.extend(pace.next(&mut pending, limit, tick).unwrap_or_default()); }
+        }
+        sent.extend(std::mem::take(&mut pending));
+        assert_eq!(sent.len(), spoken.len(), "вставлена или потеряна часть звука");
+        assert!(sent == spoken);
+
+        // Микрофон и правда замолчал: через 0,2 с идёт тишина, раньше ничего.
+        pending.push(1);
+        assert_eq!(pace.next(&mut pending, limit, tick), Some(vec![1]));
+        let after: Vec<bool> = (0..7).map(|_| pace.next(&mut pending, limit, tick).is_some()).collect();
+        assert_eq!(after, [false, false, false, false, true, true, true]);
+    }
+
     #[test]
     fn isolated_gemini_selects_one_available_pair() {
         let path = std::env::temp_dir().join(format!("jarvis-prompt-pool-{}.json", crate::settings::rand_hex(6)));
@@ -1945,8 +2026,8 @@ mod tests {
     #[test]
     fn gemini_independent_turn_can_finish_while_probe_is_pending() {
         let mut calls = GeminiCalls::default();
-        calls.register(vec!["slow".into()]);
-        calls.register(vec!["mood".into()]);
+        calls.register(1, vec!["slow".into()]);
+        calls.register(2, vec!["mood".into()]);
         let mood = json!({"id":"mood","name":"show_mood","response":{"result":"ok"}});
         calls.complete(mood.clone());
         assert_eq!(calls.take_ready(), Some(json!({"toolResponse":{"functionResponses":[mood]}})));
@@ -1958,10 +2039,46 @@ mod tests {
     }
 
     #[test]
+    fn gemini_separate_tool_calls_in_same_turn_reply_once() {
+        let mut calls = GeminiCalls::default();
+        calls.register(1, vec!["music".into()]);
+        calls.register(1, vec!["bt".into()]);
+        let bt = json!({"id":"bt","name":"bluetooth","response":{"result":"ok"}});
+        let music = json!({"id":"music","name":"music_control","response":{"result":"ok"}});
+        calls.complete(bt.clone());
+        assert!(calls.take_ready().is_none());
+        calls.complete(music.clone());
+        assert_eq!(
+            calls.take_ready().unwrap()["toolResponse"]["functionResponses"],
+            json!([music, bt])
+        );
+        assert!(calls.take_ready().is_none());
+
+        // Pre-transcript turn 0 merges with turn 1 before seal(), and seal() prevents merging after.
+        calls.register(0, vec!["a".into()]);
+        calls.register(1, vec!["b".into()]);
+        calls.seal();
+        calls.register(1, vec!["c".into()]);
+        calls.complete(json!({"id":"c"}));
+        assert_eq!(
+            calls.take_ready().unwrap()["toolResponse"]["functionResponses"],
+            json!([{"id":"c"}])
+        );
+        calls.complete(json!({"id":"a"}));
+        assert!(calls.take_ready().is_none());
+        calls.complete(json!({"id":"b"}));
+        assert_eq!(
+            calls.take_ready().unwrap()["toolResponse"]["functionResponses"],
+            json!([{"id":"a"},{"id":"b"}])
+        );
+        assert!(calls.take_ready().is_none());
+    }
+
+    #[test]
     fn gemini_parallel_siblings_reply_once_in_request_order() {
         let mut calls = GeminiCalls::default();
-        calls.register(vec![]);
-        calls.register(vec!["a".into(), "b".into()]);
+        calls.register(1, vec![]);
+        calls.register(1, vec!["a".into(), "b".into()]);
         calls.complete(json!({"id":"b"}));
         assert!(calls.take_ready().is_none());
         calls.complete(json!({"id":"a"}));
@@ -1972,8 +2089,8 @@ mod tests {
     #[test]
     fn cancelled_gemini_call_does_not_strand_or_replay_the_rest_of_the_batch() {
         let mut calls = GeminiCalls::default();
-        calls.register(vec!["first".into(), "second".into(), "third".into()]);
-        calls.register(vec!["other".into()]);
+        calls.register(1, vec!["first".into(), "second".into(), "third".into()]);
+        calls.register(2, vec!["other".into()]);
         calls.complete(json!({"id":"first"}));
         calls.complete(json!({"id":"second"}));
         calls.cancel(&[json!("third"),json!("second"),json!("unknown")]);

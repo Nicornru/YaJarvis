@@ -14,6 +14,8 @@ use std::{
     sync::mpsc::{SyncSender, sync_channel},
 };
 
+const KEY_PAGEUP: u16 = 104;
+const KEY_PAGEDOWN: u16 = 109;
 const KEY_MUTE: u16 = 113;
 const KEY_VOLUME_DOWN: u16 = 114;
 const KEY_VOLUME_UP: u16 = 115;
@@ -22,6 +24,8 @@ const KEY_MICMUTE: u16 = 248;
 const KEY_ACTION: u16 = 582;
 /// Кнопка «подсветка» Станции 3 (Orion): канал 9 сенсорной панели.
 const KEY_SCREENSAVER: u16 = 581;
+#[cfg(any(target_os = "linux", test))]
+const BUS_BLUETOOTH: u16 = 0x0005;
 const RESET_PRESSES: usize = 8;
 const WIFI_SETUP_PRESSES: usize = 5;
 const WIFI_SETUP_WINDOW: Duration = Duration::from_secs(3);
@@ -149,6 +153,17 @@ impl Slide {
 }
 
 impl ButtonResolver {
+    /// Поворот механического колёсика громкости (Станция Макс: KEY_PAGEUP/KEY_PAGEDOWN).
+    /// Саму громкость меняет прошивка, но чередование + − + − + − + − сбрасывает пароль панели.
+    pub fn rotary_step(&mut self, code: u16, now: Instant) -> Option<ButtonAction> {
+        let mapped = match code {
+            KEY_PAGEUP => KEY_VOLUME_UP,
+            KEY_PAGEDOWN => KEY_VOLUME_DOWN,
+            _ => return None,
+        };
+        self.seq.press(mapped, now).then_some(ButtonAction::PasswordReset)
+    }
+
     /// Когда разбору нужно проснуться без новых событий (дождаться, смах это или нажатие).
     pub fn next_deadline(&self) -> Option<Instant> {
         let slide = self.slide.as_ref()?;
@@ -647,6 +662,39 @@ impl MicLatch {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn is_bluetooth_bus(bustype: u16) -> bool {
+    bustype == BUS_BLUETOOTH
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_max_rotary_volume(name: &str) -> bool {
+    name.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace()) == "rotary-volume"
+}
+
+#[cfg(target_os = "linux")]
+fn input_bustype(fd: std::os::fd::RawFd) -> Option<u16> {
+    let mut id = [0u16; 4]; // struct input_id: bustype, vendor, product, version
+    let req = (2u32 << 30) | ((std::mem::size_of_val(&id) as u32) << 16) | ((b'E' as u32) << 8) | 0x02; // EVIOCGID
+    // SAFETY: fd stays open for this call and buffer size matches struct input_id (8 bytes).
+    let rc = unsafe { libc::ioctl(fd, req as _, id.as_mut_ptr()) };
+    (rc >= 0).then_some(id[0])
+}
+
+#[cfg(target_os = "linux")]
+fn input_name(fd: std::os::fd::RawFd) -> Option<String> {
+    let mut buf = [0u8; 64];
+    let req = (2u32 << 30) | ((buf.len() as u32) << 16) | ((b'E' as u32) << 8) | 0x06; // EVIOCGNAME(64)
+    // SAFETY: fd stays open for this call and buffer length matches the ioctl size.
+    let rc = unsafe { libc::ioctl(fd, req as _, buf.as_mut_ptr()) };
+    if rc < 0 {
+        return None;
+    }
+    let len = (rc as usize).min(buf.len());
+    let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+}
+
 #[cfg(target_os = "linux")]
 fn input_bit(fd: std::os::fd::RawFd, nr: u32, code: u16) -> Option<bool> {
     let mut bits = [0u8; 32];
@@ -663,6 +711,7 @@ pub fn mic_switch() -> Option<bool> {
         for dev in std::fs::read_dir("/dev/input").ok()?.flatten() {
             if dev.file_name().to_string_lossy().starts_with("event")
                 && let Ok(f) = std::fs::File::open(dev.path())
+                && !input_bustype(f.as_raw_fd()).is_some_and(is_bluetooth_bus)
                 && let Some(latch) = MicLatch::detect(f.as_raw_fd(), &dev.path())
                 && let Some(muted) = latch.read(f.as_raw_fd())
             {
@@ -835,6 +884,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
 
     let mut fds: Vec<OwnedFd> = Vec::new();
     let mut latches = Vec::new();
+    let mut rotary = Vec::new();
     let mut media=Vec::new();
     let req = eviocgbit_key(96);
     for d in devs {
@@ -844,16 +894,22 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             continue;
         }
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        if input_bustype(fd).is_some_and(is_bluetooth_bus) {
+            continue;
+        }
         let mut bits = [0u8; 96];
         let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
-        let switch = MicLatch::detect(fd, &d);
+        let is_rotary = rc >= 0
+            && input_name(fd).is_some_and(|n| is_max_rotary_volume(&n))
+            && (has_bit(&bits, KEY_PAGEUP) || has_bit(&bits, KEY_PAGEDOWN));
+        let switch = if is_rotary { None } else { MicLatch::detect(fd, &d) };
         if let Some(muted) = switch.and_then(|latch| latch.read(fd)) {
             // The initial zero on resettable boards is not a button press.
             if muted || !matches!(crate::hardware::station_model().id, "midi" | "mini1" | "mini2") {
                 on_action(ButtonAction::MicSwitch(muted));
             }
         }
-        if rc < 0 || switch.is_some()
+        if rc < 0 || switch.is_some() || is_rotary
             || has_bit(&bits, KEY_VOLUME_DOWN)
             || has_bit(&bits, KEY_VOLUME_UP)
             || has_bit(&bits, KEY_MUTE)
@@ -863,10 +919,11 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             || has_bit(&bits, KEY_SCREENSAVER)
         {
             // Only a dedicated media pad. Never take exclusive access to a mic switch.
-            if rc>=0 && switch.is_none() && !has_bit(&bits,KEY_MUTE) && !has_bit(&bits,KEY_MICMUTE)
+            if !is_rotary && rc>=0 && switch.is_none() && !has_bit(&bits,KEY_MUTE) && !has_bit(&bits,KEY_MICMUTE)
                 && (has_bit(&bits,KEY_ACTION)||has_bit(&bits,KEY_PLAYPAUSE)){
                 media.push(fd);
             }
+            rotary.push(is_rotary);
             latches.push(switch);
             fds.push(owned);
         }
@@ -968,6 +1025,15 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                             let ev = &ev[size - 8..];
                             let (typ, code) = (u16::from_le_bytes([ev[0], ev[1]]), u16::from_le_bytes([ev[2], ev[3]]));
                             let val = i32::from_le_bytes([ev[4], ev[5], ev[6], ev[7]]);
+                            if rotary[i] {
+                                if typ == 1 && val == 1 && matches!(code, KEY_PAGEUP | KEY_PAGEDOWN) {
+                                    crate::speakervol::firmware_volume_changed();
+                                    if let Some(act) = resolver.rotary_step(code, Instant::now()) {
+                                        on_action(act);
+                                    }
+                                }
+                                continue;
+                            }
                             if latches[i].is_some_and(|latch| latch.matches_event(typ, code)) {
                                 if matches!(val, 0 | 1) {
                                     on_action(ButtonAction::MicSwitch(val == 1));
@@ -1006,6 +1072,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                     MEDIA_GRABBED.store(!grabbed.is_empty(), std::sync::atomic::Ordering::Release);
                     media.retain(|fd|*fd!=pfds[i].fd);
                     pfds.remove(i);
+                    rotary.remove(i);
                     latches.remove(i);
                     fds.remove(i);
                 }
@@ -1485,4 +1552,40 @@ fn orion_ring_fast_slide_over_three_pads_is_swipe() {
     out.extend(ring.tick(at(760)));
     assert!(out.contains(&ButtonAction::PrevTrack));
     assert!(!out.iter().any(|a| matches!(a, ButtonAction::VolumeUp | ButtonAction::VolumeDown)));
+}
+
+#[test]
+fn skips_bluetooth_inputs_and_identifies_max_rotary_volume() {
+    assert!(is_bluetooth_bus(0x0005));
+    assert!(!is_bluetooth_bus(0x0010));
+    assert!(!is_bluetooth_bus(0x0019));
+    assert!(is_max_rotary_volume("rotary-volume"));
+    assert!(is_max_rotary_volume("rotary-volume\0"));
+    assert!(!is_max_rotary_volume("gpio_keypad"));
+    assert!(!is_max_rotary_volume("Yandex Remote 2"));
+}
+
+#[test]
+fn rotary_volume_alternating_steps_reset_password() {
+    let t0 = Instant::now();
+    let at = |ms: u64| t0 + Duration::from_millis(ms);
+    let mut r = ButtonResolver::default();
+    let seq = [KEY_PAGEUP, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAGEDOWN, KEY_PAGEUP, KEY_PAGEDOWN];
+    for (i, &code) in seq[..7].iter().enumerate() {
+        assert_eq!(r.rotary_step(code, at(i as u64 * 250)), None);
+    }
+    assert_eq!(r.rotary_step(seq[7], at(7 * 250)), Some(ButtonAction::PasswordReset));
+
+    // Одинаковое направление не сбрасывает пароль.
+    let mut r_same = ButtonResolver::default();
+    for i in 0..10 {
+        assert_eq!(r_same.rotary_step(KEY_PAGEUP, at(i * 200)), None);
+    }
+
+    // Пауза больше 1,5 с сбрасывает счётчик.
+    let mut r_slow = ButtonResolver::default();
+    for (i, &code) in seq[..7].iter().enumerate() {
+        assert_eq!(r_slow.rotary_step(code, at(i as u64 * 250)), None);
+    }
+    assert_eq!(r_slow.rotary_step(KEY_PAGEDOWN, at(7 * 250 + 1600)), None);
 }

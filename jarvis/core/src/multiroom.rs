@@ -1,7 +1,7 @@
 //! Opt-in music distribution on the home network. Only decoded stereo program
 //! audio enters the stream. Each connection has its own authenticated timebase.
 use crate::{
-    mp3_stream::{Aplay, Eq as MusicEq, mini1_helper, output_command},
+    mp3_stream::{Aplay, Eq as MusicEq, MusicSink, output_command_for},
     web::{App, bad, reply},
 };
 use axum::{Json, extract::State, http::StatusCode, response::Response};
@@ -555,7 +555,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
     let mut eq = MusicEq::new();
     let mut last_at = 0;
     let mut late = LateFrames::default();
-    let helper = mini1_helper(&g.app.upgrade().ok_or_else(invalid)?.data_dir);
+    let sink = MusicSink::resolve(&g.app.upgrade().ok_or_else(invalid)?.data_dir);
     loop {
         let pkt = timeout(Duration::from_secs(4), cipher.read(&mut s)).await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "audio network"))??;
@@ -599,6 +599,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
             || e.is_alarm_streaming()
             || e.is_alarm_previewing()
             || e.music_playing()
+            || crate::pc_sound::is_playing()
             || e.talking()
             || e.player.playing()
         {
@@ -613,7 +614,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
         // A short gap (next track or Wi-Fi jitter) can reuse the open output.
         // An idle heartbeat, alarm or explicit disconnect closes it above.
         if child.is_none() {
-            let process = output_command(helper.as_deref())
+            let process = output_command_for(&sink)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -625,10 +626,10 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
             eq = MusicEq::new();
         }
         last_at = at;
-        let mono = helper.is_some() && last_bt_pcm.is_none();
+        let mono = sink.is_mono() && last_bt_pcm.is_none();
         let pcm = convert(&pkt[9..], side, &mut eq, mono);
         wait_until(at).await;
-        if !mono && last_bt_pcm.is_none() {
+        if !mono && last_bt_pcm.is_none() && !crate::hardware::is_android() {
             crate::audio::send_vqe_ref_stereo_48k(&pcm);
         }
         let stdin = child

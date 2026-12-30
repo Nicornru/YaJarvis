@@ -269,6 +269,10 @@ impl WifiSetupManager {
 
     #[cfg(unix)]
     pub async fn toggle_from_button(self: &Arc<Self>) {
+        if crate::hardware::is_android() {
+            log::info!("wifi_ap: на Станции Макс (Android) точка доступа настройки не поддерживается");
+            return;
+        }
         let phase = self.inner.lock().unwrap().phase;
         match phase {
             SetupPhase::Idle => {
@@ -300,6 +304,10 @@ impl WifiSetupManager {
         }
         #[cfg(target_os = "linux")]
         {
+            if crate::hardware::is_android() {
+                let _ = play_prompt;
+                return Err("Точка доступа настройки Wi-Fi не поддерживается на Android".into());
+            }
             self.teardown_servers().await;
             let wpa_path = resolve_wpa_path(&self.inner);
             let generation = {
@@ -2465,7 +2473,7 @@ mod tests {
         let music = Arc::new(crate::music::Music::default());
         let timers = crate::timers::Timers::open(dir.join("timers.json"));
         let bio = Arc::new(crate::bio::BioStore::open(&dir));
-        let raw_mic = crate::audio::spawn_raw_mic(dir.join("raw_mic.sock"));
+        let raw_mic = crate::audio::spawn_raw_mic(dir.join("raw_mic.sock"), 1);
         let mdns = MdnsResponder::new(store.clone());
         let maintenance = crate::web::sale_prep::MaintenanceCtx {
             store: store.clone(),

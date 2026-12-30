@@ -16,6 +16,8 @@ const SOUND_DIRS: &[&str] = &[
     "/system/vendor/quasar/sounds/common",
     "/system/vendor/quasar/sounds/ru-RU",
     "/system/vendor/quasar/sounds/ru",
+    "/data/data/com.yandex.io.sdk/files/system/sounds/common",
+    "/data/data/com.yandex.io.sdk/files/system/sounds/ru-RU",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,13 +56,13 @@ impl Sound {
         match self {
             Sound::TurnOn => &["alice-iot-sounds-turn-on.opus", "alice_iot_sounds_turn_on.opus"],
             Sound::TurnOff => &["alice-iot-sounds-turn-off.opus", "alice_iot_sounds_turn_off.opus"],
-            Sound::Error => &["alice-iot-sounds-on-off-unknown-state.opus", "alice_iot_sounds_on_off_unknown_state.opus"],
-            Sound::Volume => &["volume_up.opus", "volume_up.mp3", "volume_sound.opus", "volume_sound.mp3"],
-            Sound::VolumeDown => &["volume_down.opus", "volume_down.mp3", "volume_sound.opus", "volume_sound.mp3"],
+            Sound::Error => &["alice-iot-sounds-on-off-unknown-state.opus", "alice_iot_sounds_on_off_unknown_state.opus", "error.wav"],
+            Sound::Volume => &["volume_up.opus", "volume_up.mp3", "volume_sound.opus", "volume_sound.mp3", "volume_change.wav"],
+            Sound::VolumeDown => &["volume_down.opus", "volume_down.mp3", "volume_sound.opus", "volume_sound.mp3", "volume_change.wav"],
             Sound::Timer => &["timer.opus", "timer.wav"],
             Sound::Notification => &["notification_sound.opus", "notification_sound.mp3"],
-            Sound::SpotterCancel => &["spotter_cancel.opus", "spotter_cancel.mp3"],
-            Sound::SpotterStart => &["spotter_start.opus", "spotter_start.mp3"],
+            Sound::SpotterCancel => &["spotter_cancel.opus", "spotter_cancel.mp3", "spotter_cancel.ogg"],
+            Sound::SpotterStart => &["spotter_start.opus", "spotter_start.mp3", "spotter_start.ogg"],
             Sound::BtOn => &["bluetooth_turning_on_jingle.opus"],
             Sound::BtOff => &["bluetooth_turning_off_jingle.opus"],
         }
@@ -1849,5 +1851,48 @@ mod tests {
             dir.join(ALARM_SOUND_FILE)
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn android_sound_names_and_24bit_stereo_wav_decode() {
+        assert!(SOUND_DIRS.contains(&"/data/data/com.yandex.io.sdk/files/system/sounds/common"));
+        assert!(SOUND_DIRS.contains(&"/data/data/com.yandex.io.sdk/files/system/sounds/ru-RU"));
+        assert!(Sound::Error.filenames().contains(&"error.wav"));
+        assert!(Sound::Volume.filenames().contains(&"volume_change.wav"));
+        assert!(Sound::VolumeDown.filenames().contains(&"volume_change.wav"));
+        assert!(Sound::SpotterCancel.filenames().contains(&"spotter_cancel.ogg"));
+        assert!(Sound::SpotterStart.filenames().contains(&"spotter_start.ogg"));
+
+        let channels: u16 = 2;
+        let sample_rate: u32 = 44_100;
+        let bits_per_sample: u16 = 24;
+        let frames: usize = 441;
+        let block_align = channels * (bits_per_sample / 8);
+        let byte_rate = sample_rate * u32::from(block_align);
+        let data_size = (frames * usize::from(block_align)) as u32;
+        let mut wav = Vec::with_capacity(44 + data_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        for i in 0..frames {
+            let s = (4_000_000.0 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(sample_rate)).sin()) as i32;
+            let bytes = s.to_le_bytes();
+            for _ in 0..channels {
+                wav.extend_from_slice(&bytes[..3]);
+            }
+        }
+        let decoded = decode_audio(&wav, NATIVE_RATE).unwrap();
+        assert_eq!(decoded.rate, NATIVE_RATE);
+        assert!(decoded.pcm.len() >= 470 && decoded.pcm.len() <= 490);
+        assert!(decoded.pcm.iter().any(|s| s.unsigned_abs() > 1000));
     }
 }

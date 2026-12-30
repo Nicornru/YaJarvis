@@ -56,7 +56,15 @@ impl From<crate::settings::MusicDisplayStyle> for PluginDisplayMode {
             | crate::settings::MusicDisplayStyle::OrionColumns
             | crate::settings::MusicDisplayStyle::OrionMirror
             | crate::settings::MusicDisplayStyle::OrionPulse
-            | crate::settings::MusicDisplayStyle::OrionWave => Self::Off,
+            | crate::settings::MusicDisplayStyle::OrionWave
+            | crate::settings::MusicDisplayStyle::MaxWaveCenter
+            | crate::settings::MusicDisplayStyle::MaxBarsBottom
+            | crate::settings::MusicDisplayStyle::MaxBarsCenter
+            | crate::settings::MusicDisplayStyle::MaxFlame
+            | crate::settings::MusicDisplayStyle::MaxBricks
+            | crate::settings::MusicDisplayStyle::MaxPads
+            | crate::settings::MusicDisplayStyle::MaxFluid
+            | crate::settings::MusicDisplayStyle::MaxRandom => Self::Off,
         }
     }
 }
@@ -3244,6 +3252,10 @@ pub fn alice_duck_loop(music: Arc<Music>, talking: impl Fn() -> bool + Send + 's
         let mut hold = AliceDuck::default();
         loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::android_players::talking(enabled() && talking());
+            if talking() {
+                crate::vinyl::talking(Instant::now());
+            }
             let alice_playing = music.alice.lock().unwrap().playing();
             let own_music = music.state().playing;
             let ducked = crate::speakervol::is_ducked();

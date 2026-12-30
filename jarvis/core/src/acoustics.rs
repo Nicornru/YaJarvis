@@ -1,6 +1,6 @@
 //! Near-field room compensation for Jarvis music. Never boost a null.
 use crate::{
-    mp3_stream::{mini1_helper, output_command},
+    mp3_stream::{MusicSink, output_command_for},
     web::{App, bad, reply},
 };
 use axum::{extract::State, http::StatusCode, response::Response};
@@ -87,6 +87,7 @@ pub async fn measure(State(app): State<App>) -> Response {
         e.talking()
             || e.player.playing()
             || e.music_playing()
+            || crate::pc_sound::is_playing()
             || e.timers.is_ringing()
             || e.is_alarm_streaming()
             || e.is_alarm_previewing()
@@ -112,13 +113,13 @@ pub async fn measure(State(app): State<App>) -> Response {
     if busy() || e.mic.is_muted() {
         return bad("Измерение прервано");
     }
-    let helper = mini1_helper(&app.data_dir);
-    let channels = if helper.is_some() { 1 } else { 2 };
+    let sink = MusicSink::resolve(&app.data_dir);
+    let channels = if sink.is_mono() { 1 } else { 2 };
     let bytes: Vec<u8> = probe(48000)
         .into_iter()
         .flat_map(|x| std::iter::repeat_n(x.to_le_bytes(), channels).flatten())
         .collect();
-    let Ok(mut child) = output_command(helper.as_deref())
+    let Ok(mut child) = output_command_for(&sink)
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)

@@ -18,6 +18,8 @@ const LOUDER: f64 = 3.2;
 const QUIET_ROOM: f32 = 30.0;
 /// С такой долей звонких отрезков это точно голос: у шёпота больше 35% не бывает.
 const ALOUD: f32 = 0.5;
+/// Голос громче шороха, который приняли за шёпот. Внутри шёпота такого скачка не бывает.
+const SUDDEN: f32 = 4.0;
 
 /// Во сколько раз громче обычного шёпота отвечать тому, чей шёпот слышен с громкостью `level`.
 pub fn loudness(level: Option<f32>) -> f64 {
@@ -79,6 +81,15 @@ pub struct Ear {
     level: Option<f32>,
     /// Эту реплику точно сказали в голос. Пока колонка думает, шорох в комнате её шёпотом не делает.
     aloud: bool,
+    /// Имя сказали в голос: чтобы поверить в шёпот, нужно больше речи.
+    named_aloud: bool,
+    /// Сколько отсчётов подряд звук намного громче «шёпота».
+    sudden: usize,
+    /// Человек перебил ответ: шёпотом поверх голоса колонки не перебить. Начало такой реплики накрыто
+    /// ответом, а по хвосту обычную речь не отличить (29.12.2026: «говори 30 секунд», звонких 28%).
+    interrupted: bool,
+    /// Сколько отсчётов прошло после своего звука.
+    since_own: usize,
     hum: Hum,
     /// Громкость комнаты за 3 с.
     room: VecDeque<f32>,
@@ -112,15 +123,21 @@ impl Ear {
             return Heard::default();
         }
         if own {
+            // Хвост прерванного ответа ещё звучит, новый ответ начинается после паузы.
+            self.interrupted &= self.since_own < RATE / 2;
+            self.since_own = 0;
             self.meter.playing();
             self.aloud = false;
             return Heard::default();
         }
+        self.since_own = self.since_own.saturating_add(pcm.len());
+        self.aloud |= self.interrupted;
         self.meter.feed(pcm);
         match self.meter.whispering(self.level.is_some()) {
             // Среди шороха, воды и остатков своей музыки шёпот не отличить: посреди разговора верим ему
             // только в тихой комнате.
-            Some(true) if self.level.is_none() && (self.aloud || music || !self.quiet_room()) => {}
+            Some(true) if self.level.is_none()
+                && (self.aloud || music || self.named_aloud && !self.meter.long() || !self.quiet_room()) => {}
             Some(true) => self.level = self.meter.level(),
             Some(false) => {
                 self.level = None;
@@ -128,11 +145,25 @@ impl Ear {
             }
             None => {}
         }
+        // Имя сказали в голос, потом в комнате шуршало, и вдруг заговорили: шептал не человек.
+        let level = self.room.back().copied().unwrap_or_default();
+        let jump = self.named_aloud && self.level.is_some_and(|hush| level > hush * SUDDEN);
+        self.sudden = if jump { self.sudden + pcm.len() } else { 0 };
+        if self.sudden >= RATE / 50 {
+            self.level = None;
+            self.aloud = true;
+        }
         let gain = self.level.map(gain);
         Heard {
             whisper: gain.filter(|_| live).map(|gain| high.iter().map(|v| (v * gain) as i16).collect()),
             speaking: gain.is_some() && self.meter.speaking(),
         }
+    }
+
+    /// Человек только что перебил ответ колонки.
+    pub fn interrupted(&mut self) {
+        self.interrupted = true;
+        self.since_own = 0;
     }
 
     /// В комнате тихо: в паузах речи почти ничего не слышно.
@@ -159,7 +190,10 @@ impl Ear {
         self.meter = Meter::default();
         self.level = None;
         self.aloud = false;
+        self.named_aloud = false;
+        self.sudden = 0;
         let name = by_word.then(|| name(self.recent.make_contiguous()))?;
+        self.named_aloud = name.voiced().is_some_and(|share| share > ALOUD);
         if name.whispering(false) == Some(true) {
             self.level = name.level();
         }
@@ -283,6 +317,56 @@ mod tests {
         ear.hear(&[9000; 320], true, false, false, true);
         hear(&mut ear, &whisper(60.0), false, true);
         assert!(ear.level().is_some(), "новую реплику сказали шёпотом");
+    }
+
+    /// 29.12.2026: Макса перебили обычным голосом, а он ответил шёпотом.
+    #[test]
+    fn a_phrase_that_interrupted_the_answer_is_never_a_whisper() {
+        let mut ear = Ear::default();
+        hear(&mut ear, &whisper(0.0), false, false);
+        ear.wake(false);
+        let own = |ear: &mut Ear, ms: usize| for _ in 0..ms / 20 { ear.hear(&[9000; 320], true, false, false, true); };
+        own(&mut ear, 2000);
+        ear.interrupted();
+        own(&mut ear, 300);
+        hear(&mut ear, &whisper(60.0), false, true);
+        assert_eq!(ear.meter.whispering(false), Some(true), "от реплики остался глухой хвост");
+        assert_eq!(ear.level(), None);
+        // Колонка ответила, дальше человек шепчет сам.
+        own(&mut ear, 2000);
+        hear(&mut ear, &whisper(60.0), false, true);
+        assert!(ear.level().is_some());
+    }
+
+    /// 29.12.2026: позвали в голос, «почему небо…» начинается глухо. Первые 0,1 с считались шёпотом, усиливались
+    /// в 15 раз и доходили до модели треском.
+    #[test]
+    fn a_voiceless_start_after_a_spoken_name_is_not_a_whisper() {
+        let mut ear = Ear::default();
+        hear(&mut ear, &voice(), false, false);
+        assert!(ear.wake(true).is_some_and(|name| name.whispering(false) == Some(false)));
+        let hush = whisper(60.0);
+        assert!(hear(&mut ear, &hush[..RATE * 3 / 2], false, true).is_empty(), "полсекунды шороха: рано судить");
+        assert_eq!(ear.level(), None);
+        // Шепчет и дальше: это уже шёпот.
+        hear(&mut ear, &hush[RATE..], false, true);
+        assert!(ear.level().is_some());
+    }
+
+    /// 30.12.2026: перед вопросом три секунды шуршало с громкостью 14–18, и начало вопроса усилилось в 90 раз.
+    #[test]
+    fn a_rustle_before_the_question_does_not_turn_it_into_a_whisper() {
+        let mut ear = Ear::default();
+        hear(&mut ear, &voice(), false, false);
+        ear.wake(true);
+        for _ in 0..2 { hear(&mut ear, &whisper(40.0), false, true); }
+        assert!(ear.level().is_some(), "шорох похож на шёпот");
+        let question = &voice()[RATE + 1..];
+        let lifted = hear(&mut ear, question, false, true);
+        assert!(lifted.len() <= RATE / 25, "усилено {} мс вопроса", lifted.len() * 1000 / RATE);
+        assert_eq!(ear.level(), None, "ответ не шёпотом");
+        hear(&mut ear, &whisper(40.0), false, true);
+        assert_eq!(ear.level(), None, "шорох после вопроса");
     }
 
     #[test]

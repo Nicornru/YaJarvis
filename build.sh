@@ -51,6 +51,8 @@ export JARVIS_SPOTCMD_ARM64_PATH="$tools/spotcmd-arm64"
 export JARVIS_SPOTCMD_ARMHF_PATH="$tools/spotcmd"
 "$ZIG" cc -target arm-linux-gnueabihf.2.17 -Os -s -o "$tools/mini1-pcm" station/mini1-pcm.c -ldl
 export JARVIS_MINI1_PCM_PATH="$tools/mini1-pcm"
+"$ZIG" cc -target x86_64-windows-gnu -Os -s -municode -Wall -Wextra -Wl,--subsystem,windows -o "$tools/pc-sound.exe" station/pc_sound.c -lole32 -loleaut32 -lws2_32 -lavrt -lshell32 -luser32 -lgdi32 -ladvapi32 -luuid
+export JARVIS_PC_SOUND_PATH="$tools/pc-sound.exe"
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-vqe-armhf" station/jarvis_vqe.c -ldl -lm
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-vqe-arm64" station/jarvis_vqe.c -ldl -lm
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -Wl,--disable-new-dtags,-rpath,/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib -o "$tools/jarvis-bio-armhf" station/jarvis_bio.c -ldl -lm

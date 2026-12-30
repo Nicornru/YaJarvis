@@ -2,4 +2,4 @@
 set -eu
 unset LD_LIBRARY_PATH
 DIR="$(cd "$(dirname "$0")" && pwd)"
-exec "$DIR/aaudio-sink" --rate "${1:-48000}" --channels 1
+exec "$DIR/aaudio-sink" --rate "${1:-48000}" --channels 1 --mono-to-stereo --chunk 512 --buffer-bursts 2

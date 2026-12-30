@@ -28,6 +28,10 @@ const MIN_BUFFER_BYTES: usize = 24 * 1024;
 const MAX_STREAM_REOPENS: u8 = 5;
 const STREAM_REOPEN_PAUSE: Duration = Duration::from_millis(150);
 const LEAD: Duration = Duration::from_millis(350);
+/// В винил-режиме звук идёт за рукой, поэтому запас почти не держим.
+const HAND_LEAD: Duration = Duration::from_millis(20);
+/// В режиме диджея держим декодированный запас впереди, чтобы ускорение не упиралось в сеть.
+const VINYL_LOOKAHEAD_SECS: f64 = 1.2;
 /// Смена трека вручную, пока играл прежний (веб, голос, свайп): старый уходит по косинусу, новый
 /// входит по синусу (постоянная мощность). Пользователь просил минимум — только чтобы не щёлкнуло.
 /// Сам по себе трек доигрывает до конца, поэтому автопереход сюда не попадает.
@@ -319,8 +323,46 @@ pub(crate) enum Output {
     Mixer(mix::Input),
 }
 
+/// Куда выводится музыкальный поток: штатный ALSA, моно `mini1-pcm` или стерео `aaudio-sink` на Android.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MusicSink {
+    Aplay,
+    Mini1(PathBuf),
+    AndroidStereo(PathBuf),
+}
+
+impl MusicSink {
+    pub(crate) fn is_mono(&self) -> bool {
+        matches!(self, Self::Mini1(_))
+    }
+
+    pub(crate) fn resolve(data: &Path) -> Self {
+        resolve_music_sink(data, crate::hardware::is_android())
+    }
+}
+
+pub(crate) fn resolve_music_sink(data: &Path, is_android: bool) -> MusicSink {
+    if is_android
+        && let Some(bin) = crate::pc_sound::aaudio_helper(data)
+    {
+        return MusicSink::AndroidStereo(bin);
+    }
+    if let Some(helper) = mini1_helper(data) {
+        return MusicSink::Mini1(helper);
+    }
+    MusicSink::Aplay
+}
+
 impl Output {
     pub(crate) fn open(helper: Option<&Path>, bt_pcm: Option<&str>) -> Result<(Pipe, Self), String> {
+        let sink = match helper {
+            Some(path) => MusicSink::Mini1(path.to_path_buf()),
+            None => MusicSink::Aplay,
+        };
+        Self::open_sink(&sink, bt_pcm)
+    }
+
+    pub(crate) fn open_sink(sink: &MusicSink, bt_pcm: Option<&str>) -> Result<(Pipe, Self), String> {
         if let Some(pcm) = bt_pcm.filter(|pcm| mix::mixes(pcm)) {
             let (pipe, input) = mix::open(pcm, CHANNELS, 64 * 1024).map_err(|e| format!("Bluetooth: {e}"))?;
             #[cfg(unix)]
@@ -329,14 +371,18 @@ impl Output {
             let pipe = tokio::fs::File::from_std(pipe);
             return Ok((Box::new(pipe), Self::Mixer(input)));
         }
-        let mut child = output_for_device(helper, bt_pcm)
+        let label = match sink {
+            MusicSink::AndroidStereo(_) if bt_pcm.is_none() => "aaudio-sink",
+            _ => "aplay",
+        };
+        let mut child = output_for_sink(sink, bt_pcm)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| format!("Не удалось запустить aplay: {e}"))?;
-        let pipe = child.stdin.take().ok_or("Нет входа aplay")?;
+            .map_err(|e| format!("Не удалось запустить {label}: {e}"))?;
+        let pipe = child.stdin.take().ok_or_else(|| format!("Нет входа {label}"))?;
         Ok((Box::new(pipe), Self::Process(Aplay(Some(child)))))
     }
 
@@ -416,34 +462,50 @@ fn downmix(stereo_pcm: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
-    let bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
-    if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
-    output_for_device(helper, bt_pcm.as_deref())
+    let sink = match helper {
+        Some(path) => MusicSink::Mini1(path.to_path_buf()),
+        None => MusicSink::Aplay,
+    };
+    output_command_for(&sink)
 }
 
-fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::process::Command {
-    match (bt_pcm, helper) {
-        (Some(dev), _) => {
-            let aplay = if Path::new("/usr/bin/aplay").exists() {
-                "/usr/bin/aplay"
-            } else {
-                "aplay"
-            };
-            let mut command = tokio::process::Command::new(aplay);
-            command.args([
-                "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
-            ]);
+pub(crate) fn output_command_for(sink: &MusicSink) -> tokio::process::Command {
+    let bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+    if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
+    output_for_sink(sink, bt_pcm.as_deref())
+}
+
+fn output_for_sink(sink: &MusicSink, bt_pcm: Option<&str>) -> tokio::process::Command {
+    if let Some(dev) = bt_pcm {
+        let aplay = if Path::new("/usr/bin/aplay").exists() {
+            "/usr/bin/aplay"
+        } else {
+            "aplay"
+        };
+        let mut command = tokio::process::Command::new(aplay);
+        command.args([
+            "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
+        ]);
+        return command;
+    }
+    match sink {
+        MusicSink::AndroidStereo(bin) => {
+            let mut command = tokio::process::Command::new(bin);
+            command
+                .env_remove("LD_LIBRARY_PATH")
+                .args(["--rate", "48000", "--channels", "2", "--chunk", "512", "--buffer-bursts", "2"]);
             command
         }
-        (None, Some(helper)) => {
+        MusicSink::Mini1(helper) => {
             let mut command = tokio::process::Command::new(helper);
             command
                 .env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs")
                 .arg("48000");
             command
         }
-        (None, None) => {
+        MusicSink::Aplay => {
             let aplay = if Path::new("/usr/bin/aplay").exists() {
                 "/usr/bin/aplay"
             } else {
@@ -758,7 +820,7 @@ impl Mp3StreamPlayer {
                 Some((&client, &url, &allowed)),
                 start_sec.max(0.0),
                 known_dur.max(0.0),
-                mini1_helper(&data_dir).as_deref(),
+                &MusicSink::resolve(&data_dir),
                 &gain,
                 fade_in_ms,
                 &fade_out_task,
@@ -796,7 +858,7 @@ impl Mp3StreamPlayer {
 // Short, low-level left and right notes through the same decoder, resampler
 // and output path as jarvis.audio.play. No change to music gain or queue.
 pub async fn check_channels(data_dir: &Path) -> Result<(), String> {
-    stream_mp3(None, 0., 2.1, mini1_helper(data_dir).as_deref(),
+    stream_mp3(None, 0., 2.1, &MusicSink::resolve(data_dir),
         &Arc::new(AtomicU32::new(1f32.to_bits())), 0, &Arc::new(AtomicU32::new(0)), |_, _| {}).await
 }
 
@@ -807,7 +869,7 @@ async fn stream_mp3(
     source: Option<StreamSource<'_>>,
     start_sec: f64,
     known_dur: f64,
-    helper: Option<&Path>,
+    sink: &MusicSink,
     gain_atomic: &Arc<AtomicU32>,
     fade_in_ms: u32,
     fade_out: &Arc<AtomicU32>,
@@ -867,8 +929,9 @@ async fn stream_mp3(
     };
     let mut first_audio = true;
     let mut group = crate::multiroom::Lead::connected();
+    let mut deck = crate::vinyl::Deck::new(crate::vinyl::supported());
 
-    loop {
+    'track: loop {
         while !eof && buf.len() < MIN_BUFFER_BYTES {
             match stream.next().await {
                 Some(Ok(chunk)) => {
@@ -917,14 +980,18 @@ async fn stream_mp3(
                 }
             }
         }
-        if buf.is_empty() && eof {
-            break;
-        }
-        let (consumed, res) = decoder.decode(&buf, &mut pcm_f32);
-        if consumed == 0 && eof {
-            break;
-        }
-        if consumed == 0 && !eof {
+        let mut eof_flush = false;
+        let (consumed, res) = if buf.is_empty() && eof {
+            eof_flush = true;
+            (0, None)
+        } else {
+            let (c, r) = decoder.decode(&buf, &mut pcm_f32);
+            if c == 0 && eof {
+                eof_flush = true;
+            }
+            (c, Some(r))
+        };
+        if !eof_flush && consumed == 0 && !eof {
             match stream.next().await {
                 Some(Ok(chunk)) => {
                     bytes_received = bytes_received.saturating_add(chunk.len() as u64);
@@ -952,131 +1019,189 @@ async fn stream_mp3(
                 None => break,
             }
         }
-        buf.drain(..consumed);
+        if eof_flush {
+            resampled.clear();
+        } else {
+            buf.drain(..consumed);
 
-        let info = match res {
-            Ok(info) if info.samples_produced > 0 => info,
-            Ok(_)
-            | Err(nanomp3::DecodeError::ReservoirUnavailable(_))
-            | Err(nanomp3::DecodeError::Corrupt(_)) => {
-                if let Some(fi) = res.err().and_then(|e| e.frame_info().copied())
-                    && fi.samples_produced > 0
-                    && fi.sample_rate > 0
-                {
-                    decoded_secs += fi.samples_produced as f64 / fi.sample_rate as f64;
+            let Some(res) = res else { continue };
+            let info = match res {
+                Ok(info) if info.samples_produced > 0 => info,
+                Ok(_)
+                | Err(nanomp3::DecodeError::ReservoirUnavailable(_))
+                | Err(nanomp3::DecodeError::Corrupt(_)) => {
+                    if let Some(fi) = res.err().and_then(|e| e.frame_info().copied())
+                        && fi.samples_produced > 0
+                        && fi.sample_rate > 0
+                    {
+                        decoded_secs += fi.samples_produced as f64 / fi.sample_rate as f64;
+                    }
+                    continue;
                 }
+                Err(_) => continue,
+            };
+            let frame_dur = info.samples_produced as f64 / info.sample_rate as f64;
+            decoded_secs += frame_dur;
+            if decoded_secs + 0.05 < start_sec {
                 continue;
             }
-            Err(_) => continue,
-        };
-        let frame_dur = info.samples_produced as f64 / info.sample_rate as f64;
-        decoded_secs += frame_dur;
-        if decoded_secs + 0.05 < start_sec {
-            continue;
-        }
-        let ch = info.channels.num() as usize;
-        let sample_count = info.samples_produced * ch;
-        if sample_count > pcm_f32.len() {
-            continue;
-        }
-        stereo_buf.clear();
-        if ch == 1 {
-            for &s in &pcm_f32[..sample_count] {
-                stereo_buf.push((s, s));
+            let ch = info.channels.num() as usize;
+            let sample_count = info.samples_produced * ch;
+            if sample_count > pcm_f32.len() {
+                continue;
             }
-        } else {
-            for pair in pcm_f32[..sample_count].chunks_exact(2) {
-                stereo_buf.push((pair[0], pair[1]));
+            stereo_buf.clear();
+            if ch == 1 {
+                for &s in &pcm_f32[..sample_count] {
+                    stereo_buf.push((s, s));
+                }
+            } else {
+                for pair in pcm_f32[..sample_count].chunks_exact(2) {
+                    stereo_buf.push((pair[0], pair[1]));
+                }
+            }
+            resampler.push_stereo(info.sample_rate, &stereo_buf, &mut resampled);
+            if resampled.is_empty() {
+                continue;
+            }
+            deck.push(&resampled);
+        }
+        // В режиме диджея слегка добираем декодированный буфер вперёд для плавного ускорения.
+        if crate::vinyl::active() && group.is_none() && !eof && deck.behind() < VINYL_LOOKAHEAD_SECS {
+            for _ in 0..6 {
+                if buf.len() < 4096 {
+                    break;
+                }
+                let (c2, r2) = decoder.decode(&buf, &mut pcm_f32);
+                if c2 == 0 {
+                    break;
+                }
+                buf.drain(..c2);
+                if let Ok(i2) = r2
+                    && i2.samples_produced > 0
+                {
+                    decoded_secs += i2.samples_produced as f64 / i2.sample_rate as f64;
+                    let ch2 = i2.channels.num() as usize;
+                    let sc2 = i2.samples_produced * ch2;
+                    if sc2 <= pcm_f32.len() {
+                        stereo_buf.clear();
+                        if ch2 == 1 {
+                            for &s in &pcm_f32[..sc2] {
+                                stereo_buf.push((s, s));
+                            }
+                        } else {
+                            for pair in pcm_f32[..sc2].chunks_exact(2) {
+                                stereo_buf.push((pair[0], pair[1]));
+                            }
+                        }
+                        resampler.push_stereo(i2.sample_rate, &stereo_buf, &mut resampled);
+                        if !resampled.is_empty() {
+                            deck.push(&resampled);
+                        }
+                    }
+                }
+                if deck.behind() >= VINYL_LOOKAHEAD_SECS {
+                    break;
+                }
             }
         }
-        resampler.push_stereo(info.sample_rate, &stereo_buf, &mut resampled);
-        if resampled.is_empty() {
-            continue;
-        }
-        let target_gain = f32::from_bits(gain_atomic.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        gain = if target_gain < gain {
-            target_gain
-        } else {
-            gain + (target_gain - gain) * 0.1
-        };
-        if fading.is_none() {
-            let ms = fade_out.load(Ordering::SeqCst);
-            if ms > 0 {
-                fading = Some((0, u64::from(ms) * u64::from(TARGET_RATE) / 1000));
+        loop {
+            // Группе колонок нужен общий ровный поток, крутить его рукой нельзя.
+            let (vinyl_on, turn) = crate::vinyl::sync_deck(deck.place(), deck.speed(), deck.touched());
+            deck.set_active(vinyl_on && group.is_none());
+            deck.turn(if group.is_none() { turn } else { 0.0 });
+            if !deck.play(&mut resampled) {
+                break;
             }
-        }
-        if group.as_ref().is_some_and(|g|g.stale()) {
-            if let (Some(mut lead), Some(pipe))=(group.take(),stdin.as_mut()) {
-                lead.finish(pipe).await.map_err(|e|e.to_string())?;
+            let target_gain = f32::from_bits(gain_atomic.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+            gain = if target_gain < gain {
+                target_gain
+            } else {
+                gain + (target_gain - gain) * 0.1
+            };
+            if fading.is_none() {
+                let ms = fade_out.load(Ordering::SeqCst);
+                if ms > 0 {
+                    fading = Some((0, u64::from(ms) * u64::from(TARGET_RATE) / 1000));
+                }
             }
-        }
-        if group.is_none(){group=crate::multiroom::Lead::connected();}
-        out_bytes.clear();
-        eq.refresh();
-        for &(l, r) in &resampled {
-            let (l, r) = if group.is_some() { (l,r) } else { eq.process(l, r) };
-            let mut k = gain * fade_in_gain(written, fade_in_total);
-            written += 1;
-            if let Some((pos, total)) = &mut fading {
-                k *= fade_out_gain(*pos, *total);
-                *pos += 1;
+            if group.as_ref().is_some_and(|g|g.stale()) {
+                if let (Some(mut lead), Some(pipe))=(group.take(),stdin.as_mut()) {
+                    lead.finish(pipe).await.map_err(|e|e.to_string())?;
+                }
             }
-            let ls = (l * k * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-            let rs = (r * k * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
-            out_bytes.extend_from_slice(&ls.to_le_bytes());
-            out_bytes.extend_from_slice(&rs.to_le_bytes());
-        }
+            if group.is_none(){group=crate::multiroom::Lead::connected();}
+            out_bytes.clear();
+            eq.refresh();
+            for &(l, r) in &resampled {
+                let (l, r) = if group.is_some() { (l,r) } else { eq.process(l, r) };
+                let mut k = gain * fade_in_gain(written, fade_in_total);
+                written += 1;
+                if let Some((pos, total)) = &mut fading {
+                    k *= fade_out_gain(*pos, *total);
+                    *pos += 1;
+                }
+                let ls = (l * k * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                let rs = (r * k * 32767.0).round().clamp(-32767.0, 32767.0) as i16;
+                out_bytes.extend_from_slice(&ls.to_le_bytes());
+                out_bytes.extend_from_slice(&rs.to_le_bytes());
+            }
 
-        // Follow a newly connected headset without restarting the track.
-        let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
-        if route != device {
-            stdin = None;
-            drop(player_guard.take());
-            device = route;
-        }
-        let mono = helper.is_some() && device.is_none();
-        if stdin.is_none() {
-            let (pipe, output) = Output::open(helper, device.as_deref())?;
-            stdin = Some(pipe);
-            player_guard = Some(output);
-            next_write = Instant::now();
-        }
-        let Some(ref mut writer) = stdin else { break };
-        if !first_audio && group.is_none()
-            && let Some(deadline) = next_write.checked_sub(LEAD)
-        {
-            tokio::time::sleep_until(deadline.into()).await;
-        }
-        first_audio = false;
-        if let Some(lead)=group.as_mut() {
-            lead.push(&out_bytes,&mut eq,mono,writer).await.map_err(|e|format!("Вывод в группу: {e}"))?;
-            // Lead already paces these frames. Never carry a local prebuffer
-            // deadline across a group change, reconnect or return to solo.
-            next_write = Instant::now();
-        } else if mono {
-            downmix(&out_bytes, &mut mono_bytes);
-            write_audio(writer, &mono_bytes)
-                .await
-                .map_err(|e| format!("Аудио вывод: {e}"))?;
-        } else {
-            if device.is_none() {
-                crate::audio::send_vqe_ref_stereo_48k(&out_bytes);
+            // Follow a newly connected headset without restarting the track.
+            let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+            if route != device {
+                stdin = None;
+                drop(player_guard.take());
+                device = route;
             }
-            write_audio(writer, &out_bytes)
-                .await
-                .map_err(|e| format!("Аудио вывод: {e}"))?;
+            let mono = sink.is_mono() && device.is_none();
+            if stdin.is_none() {
+                let (pipe, output) = Output::open_sink(sink, device.as_deref())?;
+                stdin = Some(pipe);
+                player_guard = Some(output);
+                next_write = Instant::now();
+            }
+            let Some(ref mut writer) = stdin else { break 'track };
+            if !first_audio && group.is_none()
+                && let Some(deadline) = next_write.checked_sub(if crate::vinyl::active() { HAND_LEAD } else { LEAD })
+            {
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            first_audio = false;
+            if let Some(lead)=group.as_mut() {
+                lead.push(&out_bytes,&mut eq,mono,writer).await.map_err(|e|format!("Вывод в группу: {e}"))?;
+                // Lead already paces these frames. Never carry a local prebuffer
+                // deadline across a group change, reconnect or return to solo.
+                next_write = Instant::now();
+            } else if mono {
+                downmix(&out_bytes, &mut mono_bytes);
+                write_audio(writer, &mono_bytes)
+                    .await
+                    .map_err(|e| format!("Аудио вывод: {e}"))?;
+            } else {
+                if device.is_none() && !crate::hardware::is_android() {
+                    crate::audio::send_vqe_ref_stereo_48k(&out_bytes);
+                }
+                write_audio(writer, &out_bytes)
+                    .await
+                    .map_err(|e| format!("Аудио вывод: {e}"))?;
+            }
+            next_write = next_write.max(Instant::now())
+                + Duration::from_secs_f64(out_bytes.len() as f64 / BYTES_PER_SEC);
+            let est_dur = if known_dur > 0.0 {
+                known_dur
+            } else {
+                decoded_secs
+            };
+            let played = (decoded_secs - deck.behind()).max(0.0);
+            progress(played.min(est_dur.max(played)), est_dur);
+            // затухание дошло до нуля: дальше не пишем, aplay доигрывает буфер и выходит сам
+            if fading.is_some_and(|(pos, total)| pos >= total) {
+                break 'track;
+            }
         }
-        next_write = next_write.max(Instant::now())
-            + Duration::from_secs_f64(out_bytes.len() as f64 / BYTES_PER_SEC);
-        let est_dur = if known_dur > 0.0 {
-            known_dur
-        } else {
-            decoded_secs
-        };
-        progress(decoded_secs.min(est_dur.max(decoded_secs)), est_dur);
-        // затухание дошло до нуля: дальше не пишем, aplay доигрывает буфер и выходит сам
-        if fading.is_some_and(|(pos, total)| pos >= total) {
-            break;
+        if eof_flush {
+            break 'track;
         }
     }
 
@@ -1375,5 +1500,23 @@ rmdir busy
             );
         }
         assert!(permitted_url("http://10.0.0.1/x", &allow(&["10.0.0.0/8"])).is_ok());
+    }
+
+    #[test]
+    fn music_sink_prefers_android_stereo_over_mono_mini1_pcm() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sink-{}", crate::settings::rand_hex(6)));
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let aaudio = dir.join("aaudio-sink");
+        let mini1 = data.join("mini1-pcm");
+        std::fs::write(&mini1, b"mini1").unwrap();
+        assert_eq!(resolve_music_sink(&data, false), MusicSink::Mini1(mini1.clone()));
+        assert!(resolve_music_sink(&data, false).is_mono());
+        std::fs::write(&aaudio, b"aaudio").unwrap();
+        let android_sink = resolve_music_sink(&data, true);
+        assert_eq!(android_sink, MusicSink::AndroidStereo(aaudio));
+        assert!(!android_sink.is_mono());
+        assert_eq!(resolve_music_sink(&data, false), MusicSink::Mini1(mini1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

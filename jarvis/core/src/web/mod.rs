@@ -32,6 +32,7 @@ mod people;
 mod fonts;
 mod icon_packs;
 mod panel;
+mod pc_sound;
 mod theme_catalog;
 mod plugins;
 mod remote_access;
@@ -78,6 +79,7 @@ pub struct Web {
     pub wifi_setup: Arc<crate::wifi_ap::WifiSetupManager>,
     pub mdns: Arc<crate::mdns::MdnsResponder>,
     pub tls: Arc<tls::TlsState>,
+    pub pc_sound: Arc<crate::pc_sound::Hub>,
     pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
@@ -112,6 +114,7 @@ impl Web {
         let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
         Arc::new(Web {
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
+            pc_sound: crate::pc_sound::Hub::new(),
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
@@ -316,6 +319,9 @@ pub fn router(app: App) -> Router {
         .route("/api/speaker/house",get(crate::multiroom::house::status).post(crate::multiroom::house::action))
         .route("/api/speaker/group", get(crate::multiroom::status).post(crate::multiroom::configure))
         .route("/api/music", get(music::get).post(music::post))
+        .route("/api/sound/computer/status", get(pc_sound::status))
+        .route("/api/sound/computer/app", get(pc_sound::download_app))
+        .route("/api/sound/computer/key", delete(pc_sound::reset_key))
         .route("/api/audio-bridge/outputs", get(audio_bridge_outputs))
         .route("/api/audio-bridge/output", post(audio_bridge_set_output))
         .route("/api/music/search", get(music::music_search))
@@ -437,6 +443,9 @@ pub fn router(app: App) -> Router {
         .route("/api/ha/phrases/{id}/generate", post(ha_bridge::phrases_generate))
         .route("/api/ha/phrases/{id}/play", post(ha_bridge::phrases_play))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_ha_bridge));
+    let pc_sound_stream = Router::new()
+        .route("/api/sound/computer", post(pc_sound::stream).layer(DefaultBodyLimit::disable()))
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_pc_sound));
     Router::new()
         .route("/healthz", get(|State(app): State<App>| async move {
             Json(json!({
@@ -454,6 +463,7 @@ pub fn router(app: App) -> Router {
         .route("/api/panel/themes/{id}/bg", get(panel::theme_bg))
         .route("/api/panel/fonts/{id}/{file}", get(fonts::font_file))
         .merge(ha_bridge)
+        .merge(pc_sound_stream)
         .merge(api)
         .route("/api/{*rest}", any(not_ported))
         .fallback(get(ui::serve))

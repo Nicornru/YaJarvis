@@ -280,6 +280,25 @@ pub struct BioStore {
     current: Mutex<Option<BioAnalysis>>,
 }
 
+fn bio_env_paths(bin: &Path, existing_ld: Option<&str>) -> (Option<PathBuf>, String) {
+    let base = crate::cmdspot::quasar_ld_library_path(existing_ld);
+    let qlibs = bin
+        .parent()
+        .map(|p| p.join("quasar-libs"))
+        .filter(|d| d.join("libtflite.so").is_file());
+    if let Some(dir) = &qlibs {
+        let dir_s = dir.to_string_lossy();
+        let ld = if base.split(':').any(|p| p == dir_s) {
+            base
+        } else {
+            format!("{dir_s}:{base}")
+        };
+        (Some(dir.clone()), ld)
+    } else {
+        (None, base)
+    }
+}
+
 /// Столько после такой беды не запускаем программу на каждое слово активации.
 const RETRY: Duration = Duration::from_secs(600);
 /// Дольше программа голос не разбирает: разговор её ждёт.
@@ -544,12 +563,13 @@ impl BioStore {
 
     fn run(&self, mode: &str, input: &[u8], limit: Duration) -> Result<(Value, String), Failed> {
         let odd = |text: String| Failed { text, lasting: false, library: false };
-        let child = Command::new(&self.bin)
-            .arg(mode)
-            .env(
-                "LD_LIBRARY_PATH",
-                crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
-            )
+        let (qlibs, ld_path) = bio_env_paths(&self.bin, std::env::var("LD_LIBRARY_PATH").ok().as_deref());
+        let mut cmd = Command::new(&self.bin);
+        cmd.arg(mode).env("LD_LIBRARY_PATH", ld_path);
+        if let Some(dir) = qlibs {
+            cmd.env("JARVIS_QUASAR_LIBS", dir);
+        }
+        let child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1154,6 +1174,24 @@ mod tests {
         // Старый общий выключатель узнавания false отключает узнавание у мигрированных людей.
         st.migrate_legacy(false, false, &[], &[]);
         assert!(!st.has_recognizable());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bio_env_paths_prefers_local_quasar_libs_when_present() {
+        let dir = std::env::temp_dir().join(format!("jarvis-bio-env-{}", rand_hex(6)));
+        let qlibs = dir.join("quasar-libs");
+        let bin = dir.join("jarvis-bio");
+        std::fs::create_dir_all(&qlibs).unwrap();
+        let (none_dir, ld0) = bio_env_paths(&bin, None);
+        assert!(none_dir.is_none());
+        assert_eq!(ld0, crate::cmdspot::quasar_ld_library_path(None));
+
+        std::fs::write(qlibs.join("libtflite.so"), b"stub").unwrap();
+        let (found, ld1) = bio_env_paths(&bin, Some("/system/lib64"));
+        assert_eq!(found, Some(qlibs.clone()));
+        assert!(ld1.starts_with(&format!("{}:", qlibs.to_string_lossy())));
+        assert!(ld1.contains("/system/lib64"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

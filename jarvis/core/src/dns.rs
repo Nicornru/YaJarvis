@@ -229,7 +229,9 @@ pub fn info(data_dir: &std::path::Path) -> serde_json::Value {
     #[cfg(target_os = "android")]
     let mut out = serde_json::json!({"backend": "android", "dot": false});
     #[cfg(target_os = "linux")]
-    let mut out = {
+    let mut out = if crate::hardware::is_android() {
+        serde_json::json!({"backend": "android", "dot": false})
+    } else {
         static DOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let unbound = unbound_available();
         serde_json::json!({
@@ -1451,7 +1453,7 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Re
 
 // ---------- Android: netd текущей Wi-Fi сети ----------
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq)]
 struct AndroidNet {
     netid: String,
@@ -1459,12 +1461,12 @@ struct AndroidNet {
     dns: Vec<String>,
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 fn valid_domain(token: &str) -> bool {
     !token.is_empty() && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 fn parse_android_dumpsys(text: &str) -> Option<AndroidNet> {
     for line in text.lines() {
         if !line.contains("NetworkAgentInfo{")
@@ -1501,19 +1503,27 @@ fn parse_android_dumpsys(text: &str) -> Option<AndroidNet> {
     None
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(any(target_os = "android", target_os = "linux", test))]
 fn android_args(net: &AndroidNet, list: &[String]) -> Vec<String> {
     let mut args = vec!["resolver".to_string(), "setnetdns".to_string(), net.netid.clone(), net.domains.clone()];
     args.extend(list.iter().cloned());
     args
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 mod android {
     use super::*;
     use std::fs;
     use std::path::Path;
     use std::sync::Mutex;
+
+    fn pick_bin(candidates: &[&'static str]) -> &'static str {
+        candidates
+            .iter()
+            .copied()
+            .find(|p| p.starts_with('/') && Path::new(p).is_file())
+            .unwrap_or(candidates[candidates.len() - 1])
+    }
 
     #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
     struct AutoDns {
@@ -1525,7 +1535,8 @@ mod android {
     static APPLIED: Mutex<Option<(String, String, String)>> = Mutex::new(None);
 
     fn android_network() -> Result<Option<AndroidNet>, String> {
-        let out = std::process::Command::new("/system/bin/dumpsys")
+        let bin = pick_bin(&["/system/bin/dumpsys", "/bin/dumpsys", "dumpsys"]);
+        let out = std::process::Command::new(bin)
             .arg("connectivity")
             .output()
             .map_err(|e| format!("dumpsys недоступен: {e}"))?;
@@ -1536,7 +1547,8 @@ mod android {
     }
 
     fn run_ndc(args: &[String]) -> Result<(), String> {
-        let out = std::process::Command::new("/system/bin/ndc")
+        let bin = pick_bin(&["/system/bin/ndc", "/bin/ndc", "ndc"]);
+        let out = std::process::Command::new(bin)
             .args(args)
             .output()
             .map_err(|e| format!("ndc недоступен: {e}"))?;
@@ -1584,7 +1596,7 @@ mod android {
         let _lock = fs::OpenOptions::new().create(true).read(true).write(true).open(lock_path).ok();
         let want_servers = if mode == Mode::Custom { entries } else { &[] };
         if want_servers.iter().any(Entry::is_tls) {
-            return Err("DoT не поддерживается системным DNS Android 6".into());
+            return Err("DoT не поддерживается системным DNS Android".into());
         }
         if want_servers.is_empty() {
             if !active.is_file() {
@@ -1678,7 +1690,12 @@ pub fn cli_filter(
 
 #[cfg(target_os = "linux")]
 pub fn apply(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Result<(), String> {
-    record_dns_result(data_dir, sync_unbound(data_dir, mode, entries))
+    let res = if crate::hardware::is_android() {
+        android::apply(data_dir, mode, entries)
+    } else {
+        sync_unbound(data_dir, mode, entries)
+    };
+    record_dns_result(data_dir, res)
 }
 
 #[cfg(target_os = "android")]
@@ -1698,6 +1715,9 @@ pub fn apply(_data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Resu
 pub fn restore_hook(data_dir: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        if crate::hardware::is_android() {
+            return Ok(());
+        }
         return restore_stock_hook(data_dir);
     }
     #[cfg(not(target_os = "linux"))]
@@ -1710,6 +1730,10 @@ pub fn restore_hook(data_dir: &std::path::Path) -> Result<(), String> {
 pub fn init(store: crate::settings::Store, data_dir: std::path::PathBuf) {
     #[cfg(target_os = "linux")]
     {
+        if crate::hardware::is_android() {
+            android::watch(store, data_dir);
+            return;
+        }
         let (mode_text, servers_text) = store.with(|s| (s.dns_mode.clone(), s.dns_servers.clone()));
         let mode = Mode::effective(&mode_text, &servers_text);
         let entries = servers(&servers_text);
@@ -1744,6 +1768,19 @@ forward-zone:
 
     fn entries(text: &str) -> Vec<Entry> {
         servers(&normalize_text(text).unwrap())
+    }
+
+    #[test]
+    fn parses_live_android9_max_dumpsys_connectivity() {
+        let sample = "  NetworkAgentInfo{ ni{[type: WIFI[], state: CONNECTED/CONNECTED, reason: (unspecified), extra: (none), failover: false, available: true, roaming: false]}  network{100}  nethandle{432902426637}  lp{{InterfaceName: wlan0 LinkAddresses: [fe80::aeba:c0ff:fe4a:499e/64,192.168.2.42/24,]  Routes: [0.0.0.0/0 -> 192.168.2.1 wlan0,] DnsAddresses: [192.168.2.1,] UsePrivateDns: false PrivateDnsServerName: null Domains: lan MTU: 0 }}}\n";
+        assert_eq!(
+            parse_android_dumpsys(sample),
+            Some(AndroidNet {
+                netid: "100".into(),
+                domains: "lan".into(),
+                dns: vec!["192.168.2.1".into()],
+            })
+        );
     }
 
     #[test]

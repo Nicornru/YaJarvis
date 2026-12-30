@@ -27,8 +27,19 @@ pub(crate) fn log_path(data_dir: &Path, source: &str) -> PathBuf {
         "media" => Path::new("/data/quasar/daemons_logs/mediad.log").to_path_buf(),
         _ => {
             let standard = Path::new("/tmp/jarvisd/jarvisd.log");
+            let journal = data_dir.join("journal").join("jarvis.log");
             if standard.exists() {
                 standard.to_path_buf()
+            } else if data_dir.join("jarvisd.log").exists() {
+                data_dir.join("jarvisd.log")
+            } else if let Some(parent_log) = data_dir
+                .parent()
+                .map(|p| p.join("jarvisd.log"))
+                .filter(|p| p.exists())
+            {
+                parent_log
+            } else if journal.exists() {
+                journal
             } else {
                 data_dir.join("jarvisd.log")
             }
@@ -94,7 +105,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "version":crate::version(), "model":model.id, "arch":jarvis_station::arch(),
             "uptime_s":app.started.elapsed().as_secs(), "no_alice":s.standalone_no_alice,
             "no_alice_marker":app.data_dir.join("no-alice").exists(),
-            "alice_running":crate::alice::voice_daemon_running(),
+            "alice_running":crate::alice::voice_daemon_running() || crate::alice::android_running(),
             "bluetooth":{"mode":s.bt_mode, "powered":bt.supported.then_some(bt.powered),
                          "discoverable":bt.supported.then_some(bt.discoverable),
                          "pairable":bt.supported.then_some(bt.pairable),
@@ -234,6 +245,7 @@ pub(crate) fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     push_secret(&mut set, &s.password_hash);
     push_secret(&mut set, &s.session_key);
     push_secret(&mut set, &s.ha_bridge_token);
+    push_secret(&mut set, &s.pc_sound_key);
 
     if let Some(token) = s.home_assistant.get("token").and_then(Value::as_str) {
         push_secret(&mut set, token);
@@ -802,6 +814,18 @@ fn environment_section(data_dir: &Path) -> String {
     for line in mem.lines().filter(|l| ["MemTotal:", "MemAvailable:", "SwapTotal:", "SwapFree:"].iter().any(|p| l.starts_with(p))) {
         let _ = writeln!(out, "{}", line.split_whitespace().collect::<Vec<_>>().join(" "));
     }
+    let helper_path = |name: &str| {
+        let local = data_dir.join(name);
+        if local.exists() {
+            local
+        } else {
+            data_dir
+                .parent()
+                .map(|p| p.join(name))
+                .filter(|p| p.exists())
+                .unwrap_or(local)
+        }
+    };
     let files: Vec<(String, PathBuf)> = vec![
         ("/usr/bin/aplay".into(), PathBuf::from("/usr/bin/aplay")),
         ("/system/bin/tinyplay".into(), PathBuf::from("/system/bin/tinyplay")),
@@ -810,6 +834,10 @@ fn environment_section(data_dir: &Path) -> String {
         ("jarvis-vqe".into(), data_dir.join("jarvis-vqe")),
         ("jarvis-bio".into(), data_dir.join("jarvis-bio")),
         ("vqe_tap.so".into(), data_dir.join("vqe_tap.so")),
+        ("aaudio-sink".into(), helper_path("aaudio-sink")),
+        ("dns-stub".into(), helper_path("dns-stub")),
+        ("max-mic.sh".into(), helper_path("max-mic.sh")),
+        ("/vendor/lib/soundfx/libyandexvqe.orig.so".into(), PathBuf::from("/vendor/lib/soundfx/libyandexvqe.orig.so")),
         ("no-alice".into(), data_dir.join("no-alice")),
         ("/tmp/jarvisd/mic.sock".into(), PathBuf::from("/tmp/jarvisd/mic.sock")),
     ];
@@ -827,7 +855,11 @@ fn environment_section(data_dir: &Path) -> String {
             }
         }
     }
-    let wanted = ["jarvisd", "maind", "mediad", "jarvis-vqe", "spotcmd", "aplay", "mini1-pcm", "quasar", "youtube", "plugin"];
+    let wanted = [
+        "jarvisd", "maind", "mediad", "jarvis-vqe", "spotcmd", "aplay", "mini1-pcm", "quasar",
+        "youtube", "plugin", "m.yandex.io.sdk", "audioserver", "aaudio-sink", "dns-stub",
+        "dropbear", "adbd",
+    ];
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     if let Ok(dir) = std::fs::read_dir("/proc") {
         for entry in dir.flatten() {
@@ -884,7 +916,13 @@ fn environment_section(data_dir: &Path) -> String {
     };
     let _ = writeln!(out, "jarvisd.sh_features: {jsh_features}");
     let mut qlibs = Vec::new();
-    for dir in ["/system/vendor/quasar/libs", "/system/vendor/quasar/lib", "/system/vendor/lib"] {
+    for dir in [
+        "/system/vendor/quasar/libs",
+        "/system/vendor/quasar/lib",
+        "/system/vendor/lib",
+        "/vendor/lib/soundfx",
+        "/vendor/lib64",
+    ] {
         if let Ok(rd) = std::fs::read_dir(dir) {
             let mut so: Vec<String> = rd
                 .flatten()
@@ -917,7 +955,15 @@ fn environment_section(data_dir: &Path) -> String {
     let _ = writeln!(out, "spotter_models: alisa=[{}] yandex=[{}]", models("alisa"), models("yandex"));
     // только имена файлов: какое устройство моделей у этой прошивки (flags/multiflags, части 0/1)
     for kind in ["alisa", "yandex"] {
-        let dir = Path::new("/system/vendor/quasar/spotter_models/activation").join(kind);
+        let Some(dir) = [
+            "/system/vendor/quasar/spotter_models/activation",
+            "/data/data/com.yandex.io.sdk/files/system/spotter_models/activation",
+        ]
+        .into_iter()
+        .map(|root| Path::new(root).join(kind))
+        .find(|p| p.is_dir()) else {
+            continue;
+        };
         let Ok(rd) = std::fs::read_dir(&dir) else { continue };
         let mut names: Vec<String> = Vec::new();
         for e in rd.flatten() {
@@ -1818,5 +1864,34 @@ openai: [REDACTED]"));
         assert!(report_text.contains("no_alice: true"));
         assert!(report_text.contains("[maind.log (архив — Алиса выключена)]"));
         assert!(!report_text.contains("\n[maind.log]\n"));
+    }
+
+    #[test]
+    fn log_path_finds_parent_dir_log() {
+        let base = std::env::temp_dir().join(format!("jarvis-logpath-{}", crate::settings::rand_hex(6)));
+        let data = base.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let parent_log = base.join("jarvisd.log");
+        std::fs::write(&parent_log, "ok\n").unwrap();
+        let resolved = log_path(&data, "jarvis");
+        if !Path::new("/tmp/jarvisd/jarvisd.log").exists() {
+            assert_eq!(resolved, parent_log);
+        }
+        let data_log = data.join("jarvisd.log");
+        std::fs::write(&data_log, "data\n").unwrap();
+        let resolved2 = log_path(&data, "jarvis");
+        if !Path::new("/tmp/jarvisd/jarvisd.log").exists() {
+            assert_eq!(resolved2, data_log);
+        }
+        let _ = std::fs::remove_file(&data_log);
+        let _ = std::fs::remove_file(&parent_log);
+        let journal_log = data.join("journal").join("jarvis.log");
+        std::fs::create_dir_all(journal_log.parent().unwrap()).unwrap();
+        std::fs::write(&journal_log, "journal\n").unwrap();
+        let resolved3 = log_path(&data, "jarvis");
+        if !Path::new("/tmp/jarvisd/jarvisd.log").exists() {
+            assert_eq!(resolved3, journal_log);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

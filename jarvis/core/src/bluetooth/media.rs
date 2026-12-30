@@ -360,6 +360,34 @@ impl Phone {
 async fn send(remote: &Remote, method: &str) -> Result<(), String> {
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            let keycode = match method {
+                "Play" => "126",
+                "Pause" => "127",
+                "Next" => "87",
+                "Previous" => "88",
+                _ => return Err("Неизвестная команда плеера Bluetooth.".into()),
+            };
+            let bin = ["/system/bin/input", "/bin/input"]
+                .into_iter()
+                .find(|p| std::path::Path::new(p).is_file())
+                .unwrap_or("input");
+            let mut cmd = tokio::process::Command::new(bin);
+            cmd.kill_on_drop(true)
+                .env("ANDROID_ROOT", "/system")
+                .env("ANDROID_DATA", "/data")
+                .args(["keyevent", keycode]);
+            let ok = tokio::time::timeout(Duration::from_secs(2), cmd.status())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some_and(|st| st.success());
+            return if ok {
+                Ok(())
+            } else {
+                Err("Плеер телефона не принял команду по Bluetooth.".into())
+            };
+        }
         let mut calls = Vec::new();
         if let Some(path) = &remote.player {
             calls.push((path, "org.bluez.MediaPlayer1"));
@@ -452,8 +480,143 @@ fn signals() -> Option<(
     Some((child, lines))
 }
 
+#[cfg(any(unix, test))]
+fn should_refresh_android(elapsed: Option<Duration>, interval: Duration, force: bool) -> bool {
+    force || elapsed.is_none_or(|d| d >= interval)
+}
+
+#[cfg(unix)]
+async fn watch_android(engine: std::sync::Weak<crate::engine::Engine>) {
+    const STATUS_POLL: Duration = Duration::from_secs(4);
+    const FAST_TICK: Duration = Duration::from_millis(500);
+    let Some(mut local) = engine.upgrade().map(|e| e.music.playback_changes()) else {
+        return;
+    };
+    let mut last: Option<(bool, bool)> = None;
+    let mut last_pause: Option<Instant> = None;
+    let mut idle = super::adapter::IdleTimer::default();
+    let mut cached = super::BtStatus::default();
+    let mut last_status_poll: Option<Instant> = None;
+    let mut cached_media_playing = false;
+    let mut last_media_poll: Option<Instant> = None;
+    let mut prev_local = false;
+    let mut local_woke = true;
+    loop {
+        let Some(e) = engine.upgrade() else { break };
+        let local_now = e.music.local_playing();
+        let local_changed = local_woke || local_now != prev_local;
+        prev_local = local_now;
+        local_woke = false;
+        let binder_playing = crate::android_players::bt_playing();
+        let cached_connected = cached.active_profile == "A2DP" && !cached.connected.is_empty();
+        let refresh_status = should_refresh_android(
+            last_status_poll.map(|at| at.elapsed()),
+            STATUS_POLL,
+            local_changed || (binder_playing && !cached_connected),
+        );
+        if refresh_status {
+            cached = tokio::task::spawn_blocking(super::android_status)
+                .await
+                .unwrap_or_default();
+            last_status_poll = Some(Instant::now());
+        }
+        let a2dp_mac = cached.active_mac.clone();
+        let connected = cached.active_profile == "A2DP" && !cached.connected.is_empty();
+        let bt_playing = if connected {
+            if binder_playing {
+                cached_media_playing = false;
+                last_media_poll = None;
+                true
+            } else {
+                if should_refresh_android(
+                    last_media_poll.map(|at| at.elapsed()),
+                    STATUS_POLL,
+                    refresh_status,
+                ) {
+                    cached_media_playing = tokio::task::spawn_blocking(|| {
+                        let bin = ["/system/bin/dumpsys", "/bin/dumpsys"]
+                            .into_iter()
+                            .find(|p| std::path::Path::new(p).is_file())
+                            .unwrap_or("dumpsys");
+                        std::process::Command::new(bin)
+                            .arg("media_session")
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .is_some_and(|o| {
+                                let text = String::from_utf8_lossy(&o.stdout);
+                                let mut in_bt = false;
+                                for line in text.lines() {
+                                    let t = line.trim();
+                                    if t.contains("com.android.bluetooth") {
+                                        in_bt = true;
+                                    } else if in_bt && t.starts_with("state=PlaybackState") {
+                                        return t.contains("state=3");
+                                    } else if in_bt && t.contains("package=") {
+                                        in_bt = false;
+                                    }
+                                }
+                                false
+                            })
+                    })
+                    .await
+                    .unwrap_or(false);
+                    last_media_poll = Some(Instant::now());
+                }
+                cached_media_playing
+            }
+        } else {
+            cached_media_playing = false;
+            last_media_poll = None;
+            false
+        };
+        let remote = connected.then(|| Remote {
+            device: format!("android-bt:{a2dp_mac}"),
+            player: None,
+            control: true,
+            playing: bt_playing,
+            paused: !bt_playing,
+            stream: bt_playing,
+            transport_volume: None,
+        });
+        e.music.phone.0.lock().unwrap().update(remote, Instant::now());
+        let previous = last.replace((connected, bt_playing));
+        if bt_playing && !previous.is_some_and(|(_, p)| p) {
+            e.music.cancel_voice_resume();
+        }
+        super::adapter::check_idle(&mut idle, false, &e.store).await;
+        let conflict = e.music.phone.playing() && local_now;
+        if !conflict {
+            last_pause = None;
+        } else if !e.timers.is_ringing()
+            && !e.is_alarm_streaming()
+            && last_pause.is_none_or(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            last_pause = Some(Instant::now());
+            e.music.pause_for_phone(&e.host).await;
+        }
+        let delay = if conflict || connected || local_now || binder_playing {
+            FAST_TICK
+        } else {
+            Duration::from_secs(2)
+        };
+        drop(e);
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {},
+            changed = local.changed() => {
+                if changed.is_err() { break; }
+                local_woke = true;
+            },
+        }
+    }
+}
+
 #[cfg(unix)]
 pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
+    if crate::hardware::is_android() {
+        watch_android(engine).await;
+        return;
+    }
     let Some(mut local) = engine.upgrade().map(|e| e.music.playback_changes()) else {
         return;
     };

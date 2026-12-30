@@ -19,6 +19,7 @@ const RULES: &[(&str, &str, &[&str])] = &[
     ("fiero", "Fiero Hi", &["blackthorn", "fiero"]),
     ("mini2", "Яндекс Станция Мини 2", &["station-mini2", "station-mini-2", "yandexmini_2", "mini 2", "мини 2"]),
     ("station2", "Яндекс Станция 2", &["station-midi", "yandexmidi", "station midi"]),
+    ("duomax", "Яндекс Станция Дуо Макс", &["chiron", "duo max", "дуо макс", "duomax", "yandexstation_duo"]),
     ("max", "Яндекс Станция Макс", &["yandexstation_2", "station max", "станция макс"]),
     ("station1", "Яндекс Станция первого поколения", &["tulip", "yandexstation"]),
     ("hub", "Умный хаб Яндекса", &["saturn"]),
@@ -53,6 +54,12 @@ mod tests {
         assert_eq!(detect("amlogic,axg", "axg_s420_v03", "", "").id, "mini1");
         assert_eq!(detect("yandex,mango", "", "", "").id, "street");
         assert_eq!(detect("", "", "", "Yandex-Station-Street-DMPV").id, "street");
+        assert_eq!(detect("amlogic,chiron", "", "", "").id, "duomax");
+        assert_eq!(detect("", "", "yandexstation_duo", "").id, "duomax");
+        assert_eq!(detect("", "", "", "Yandex Station Duo Max").id, "duomax");
+        assert_eq!(detect("", "", "yandexstation_2", "").id, "max");
+        assert_eq!(detect("allwinner,tulip", "", "", "").id, "station1");
+        assert_eq!(detect("", "", "yandexstation", "").id, "station1");
         assert_eq!(detect("", "", "", "").id, "unknown");
     }
 }

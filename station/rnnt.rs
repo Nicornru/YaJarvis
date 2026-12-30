@@ -11,6 +11,26 @@ unsafe extern "C" {
     fn dlopen(name: *const c_char, flags: i32) -> P;
     fn dlsym(lib: P, name: *const c_char) -> P;
 }
+fn dlopen_lib(name: &str) -> P {
+    let mut candidates = Vec::new();
+    if let Some(dir) = std::env::var_os("JARVIS_QUASAR_LIBS") {
+        let dir = Path::new(&dir);
+        if !dir.as_os_str().is_empty() {
+            candidates.push(dir.join(name));
+        }
+    }
+    candidates.push(Path::new("/system/vendor/quasar/libs").join(name));
+    candidates.push(Path::new(name).to_path_buf());
+    for path in candidates {
+        if let Ok(c) = CString::new(path.as_os_str().as_encoded_bytes()) {
+            let h = unsafe { dlopen(c.as_ptr(), 258) };
+            if !h.is_null() {
+                return h;
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
 macro_rules! api {
  ($($name:ident($($arg:ty),*) -> $out:ty;)*) => {
  #[allow(non_snake_case)]
@@ -18,8 +38,8 @@ macro_rules! api {
  impl Api {
  fn load()->Self {
  unsafe {
- dlopen(c"/system/vendor/quasar/libs/libiconv.so".as_ptr(),258);
- let lib=dlopen(c"/system/vendor/quasar/libs/libtflite.so".as_ptr(),258);
+ let _ = dlopen_lib("libiconv.so");
+ let lib = dlopen_lib("libtflite.so");
 
  assert!(!lib.is_null(),"TFLite unavailable");
  Self { $($name:{

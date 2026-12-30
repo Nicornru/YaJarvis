@@ -55,7 +55,8 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let own_display = crate::hardware::station_model().id == "midi";
     let orion = crate::hardware::station_model().id == "station3";
-    let has_midi_music = leds.music_available() || leds.display_available();
+    let is_max = crate::hardware::station_model().id == "max";
+    let has_midi_music = leds.music_available() || leds.display_available() || is_max;
     let has_clock = leds.clock_display_available();
     let mut last_cover = None;
     let mut last_title = String::new();
@@ -66,7 +67,12 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
     loop {
         tick.tick().await;
         let settings = store.led_for();
-        let playing_now = music.playing();
+        let playing_now = music.playing()
+            || crate::pc_sound::is_playing()
+            || (is_max
+                && (crate::android_players::playing()
+                    || (leds.phase() == crate::led::Mode::Off
+                        && crate::music_meter::live_16k_audible())));
         if was_playing && !playing_now { leds.release_plugin_on_playback_stop(); }
         was_playing = playing_now;
         // С анимациями Алисы кольцо под её музыку и блютуз рисует прошивка, наше — только для плагинов.
@@ -94,9 +100,11 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
         } else {
             effective_display
         };
+        let max_display_active = is_max && playing_now && settings.music_display != crate::settings::MusicDisplayStyle::Off;
         let display_active = playing_now
-            && (!hers || own_display)
+            && (!hers || own_display || is_max)
             && ((leds.display_available() && (effective_display != crate::music::PluginDisplayMode::Off || custom_text))
+                || max_display_active
                 || (has_clock && progress_mode));
         let title = if display_active && !custom_text && effective_display == crate::music::PluginDisplayMode::Title {
             music.playing_title()
@@ -136,7 +144,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
                 crate::plugin_feed::publish_cover(&[]);
             }
             if has_midi_music {
-                if !ring_active && !(display_active && leds.display_available()) {
+                if !ring_active && !(display_active && (leds.display_available() || is_max)) {
                     leds.set_music(None);
                 } else {
                     leds.set_music(Some(look(&settings, midi_display_style, !hers, [[0.; 3]; 3], 0)));
@@ -179,7 +187,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
                     let (colors, used) = expand(palette.as_deref().unwrap_or_default(), count);
                     leds.set_music(Some(look(&settings, midi_display_style, !hers, colors, used)));
                 }
-                None if !ring_active && !(display_active && leds.display_available()) => leds.set_music(None),
+                None if !ring_active && !(display_active && (leds.display_available() || is_max)) => leds.set_music(None),
                 None => leds.set_music(Some(look(&settings, midi_display_style, !hers, [[0.; 3]; 3], 0))),
             }
         }

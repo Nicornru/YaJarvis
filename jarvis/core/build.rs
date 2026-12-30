@@ -34,6 +34,8 @@ fn main() {
     emit_bundled_helper("bundled_tap_arm64", "JARVIS_TAP_ARM64_PATH", is_arm64);
     emit_bundled_helper("bundled_bio_armhf", "JARVIS_BIO_ARMHF_PATH", is_arm_or_arm64);
     emit_bundled_helper("bundled_bio_arm64", "JARVIS_BIO_ARM64_PATH", is_arm64);
+    emit_bundled_helper("bundled_bio_android_arm64", "JARVIS_BIO_ANDROID_ARM64_PATH", is_arm64);
+    emit_bundled_helper("bundled_pc_sound", "JARVIS_PC_SOUND_PATH", true);
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
         // Rust's self-contained musl combines libm into libc.a; libopus_sys emits -lm.
         let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());

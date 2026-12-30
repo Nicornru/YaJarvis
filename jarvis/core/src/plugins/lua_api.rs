@@ -761,6 +761,28 @@ pub fn install(
         })?)?;
         api.set("led", table)?;
     }
+    if m.permissions.iter().any(|p| p == "vinyl") {
+        use crate::vinyl;
+        let table = lua.create_table()?;
+        let stop = stopped.clone();
+        table.set("start", lua.create_function(move |_, options: Option<Table>| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(fail("плагин остановлен"));
+            }
+            let number = |key: &str| options.as_ref().map(|o| o.get::<Option<f64>>(key)).transpose().map(Option::flatten);
+            let step = number("step")?.filter(|v| v.is_finite()).unwrap_or(vinyl::STEP);
+            let idle = number("idle")?.filter(|v| v.is_finite()).map_or(vinyl::IDLE, |v| Duration::from_secs_f64(v.clamp(3.0, 600.0)));
+            Ok(match vinyl::start(step, idle) {
+                Ok(()) => (true, None),
+                Err(reason) => (false, Some(reason)),
+            })
+        })?)?;
+        table.set("stop", lua.create_function(|_, ()| Ok(vinyl::stop()))?)?;
+        table.set("state", lua.create_function(|lua, ()| {
+            lua.to_value(&json!({"supported": vinyl::supported(), "active": vinyl::active(), "music": vinyl::has_music()}))
+        })?)?;
+        api.set("vinyl", table)?;
+    }
     if m.permissions.iter().any(|p| p == "spectrum") {
         let table = lua.create_table()?;
         table.set(

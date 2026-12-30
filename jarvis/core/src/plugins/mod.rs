@@ -2595,9 +2595,7 @@ impl Host {
         }
         self.stop(id).await;
         for path in [dir, self.dir().join(format!("{id}.old")), self.dir().join(format!("{id}.tmp"))] {
-            std::fs::remove_dir_all(path).or_else(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
-            }).map_err(|error| error.to_string())?;
+            crate::blocking::block_in_place(|| crate::blocking::remove_dir_all_if_exists(&path)).map_err(|error| error.to_string())?;
         }
         self.forget_data(id).map_err(|error| error.to_string())?;
         let mut g = self.inner.lock().unwrap();

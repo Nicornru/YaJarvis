@@ -361,11 +361,10 @@ fn read_wlan0_ipv4_output() -> Option<String> {
     if !cfg!(unix) {
         return None;
     }
-    let bin = if std::path::Path::new("/sbin/ip").exists() {
-        "/sbin/ip"
-    } else {
-        "ip"
-    };
+    let bin = ["/sbin/ip", "/bin/ip", "/system/bin/ip"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("ip");
     let out = Command::new(bin)
         .args(["-4", "-o", "addr", "show", "dev", "wlan0"])
         .output()
@@ -465,15 +464,100 @@ fn run_wpa(args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+pub fn parse_android_dumpsys_wifi(raw: &str, ip: Option<&str>) -> WifiStatus {
+    let mut st = WifiStatus {
+        supported: true,
+        ip: ip.unwrap_or("").to_string(),
+        ..Default::default()
+    };
+    for line in raw.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("mWifiInfo") else { continue };
+        if let Some(after) = rest.split("SSID:").nth(1) {
+            let ssid = after.split(',').next().unwrap_or("").trim().trim_matches('"');
+            if !ssid.is_empty() && ssid != "<unknown ssid>" && ssid != "0x" {
+                st.ssid = ssid.to_string();
+            }
+        }
+        if let Some(after) = rest.split("Supplicant state:").nth(1) {
+            let state = after.split(',').next().unwrap_or("").trim();
+            if !state.is_empty() {
+                st.state = state.to_string();
+                st.connected = state == "COMPLETED" && !st.ssid.is_empty();
+            }
+        }
+        break;
+    }
+    st
+}
+
+pub fn parse_android_saved_networks(raw: &str, current_ssid: &str) -> Vec<SavedNetwork> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        let Some(after_id) = t.strip_prefix("ID:") else { continue };
+        let Some((id_part, rest)) = after_id.trim_start().split_once("SSID:") else { continue };
+        let Ok(id) = id_part.trim().parse::<u32>() else { continue };
+        let rest = rest.trim_start();
+        let ssid = if let Some(inner) = rest.strip_prefix('"') {
+            inner.split('"').next().unwrap_or("").to_string()
+        } else {
+            rest.split_whitespace().next().unwrap_or("").to_string()
+        };
+        if ssid.is_empty() || out.iter().any(|n: &SavedNetwork| n.id == id) {
+            continue;
+        }
+        out.push(SavedNetwork {
+            id,
+            current: !current_ssid.is_empty() && ssid == current_ssid,
+            ssid,
+            disabled: false,
+        });
+    }
+    out
+}
+
+fn run_dumpsys_wifi() -> Option<String> {
+    if !cfg!(unix) {
+        return None;
+    }
+    let bin = ["/system/bin/dumpsys", "/bin/dumpsys"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("dumpsys");
+    let out = Command::new(bin).arg("wifi").output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 pub fn status() -> WifiStatus {
+    if crate::hardware::is_android() {
+        let ip = has_ipv4_on_wlan0();
+        return run_dumpsys_wifi()
+            .map(|raw| parse_android_dumpsys_wifi(&raw, ip.as_deref()))
+            .unwrap_or(WifiStatus {
+                supported: true,
+                ip: ip.unwrap_or_default(),
+                ..Default::default()
+            });
+    }
     run_wpa(&["status"]).map(|s| parse_status(&s)).unwrap_or_default()
 }
 
 pub fn list_networks() -> Result<Vec<SavedNetwork>, String> {
+    if crate::hardware::is_android() {
+        let raw = run_dumpsys_wifi().ok_or_else(|| "dumpsys wifi недоступен".to_string())?;
+        let cur = parse_android_dumpsys_wifi(&raw, None);
+        return Ok(parse_android_saved_networks(&raw, &cur.ssid));
+    }
     Ok(parse_list_networks(&run_wpa(&["list_networks"])?))
 }
 
 pub fn scan() -> Result<Vec<ScanEntry>, String> {
+    if crate::hardware::is_android() {
+        return Err("Настройка Wi-Fi на Android выполняется через приложение Яндекса или систему".into());
+    }
     let before_raw = run_wpa(&["scan_results"]).unwrap_or_default();
     let mut best = parse_scan_results(&before_raw);
     if let Ok(resp) = run_wpa(&["scan"])
@@ -521,6 +605,9 @@ pub fn scan() -> Result<Vec<ScanEntry>, String> {
 }
 
 pub fn connect(ssid: &str, psk: &str) -> Result<String, String> {
+    if crate::hardware::is_android() {
+        return Err("Настройка Wi-Fi на Android выполняется через приложение Яндекса или систему".into());
+    }
     let ssid = validate_ssid(ssid)?;
     validate_psk(psk)?;
     let net_id_str = run_wpa(&["add_network"])?;
@@ -558,6 +645,9 @@ pub fn connect(ssid: &str, psk: &str) -> Result<String, String> {
 }
 
 pub fn remove(id: u32) -> Result<(), String> {
+    if crate::hardware::is_android() {
+        return Err("Настройка Wi-Fi на Android выполняется через приложение Яндекса или систему".into());
+    }
     let s = run_wpa(&["remove_network", &id.to_string()])?;
     if !s.contains("OK") {
         return Err("Не удалось удалить сеть".into());
@@ -767,6 +857,27 @@ network={
         assert_eq!(
             resolve_wpa_conf_path(None, |p| p == std::path::Path::new("/bkupgrade/data")),
             PathBuf::from(WPA_CONF_PATH)
+        );
+    }
+
+    #[test]
+    fn parses_live_android9_max_dumpsys_wifi() {
+        let sample = "Wi-Fi is enabled\n\
+mWifiInfo SSID: NewFPV_5G, BSSID: 44:f7:70:ce:92:d8, MAC: <none>, Supplicant state: COMPLETED, RSSI: -40, Link speed: 866Mbps, Frequency: 5260MHz, Net ID: 0\n\
+ID: 0 SSID: \"NewFPV_5G\" PROVIDER-NAME: null BSSID: null FQDN: null PRIO: 0 HIDDEN: false\n";
+        let st = parse_android_dumpsys_wifi(sample, Some("192.168.2.42"));
+        assert!(st.supported && st.connected);
+        assert_eq!(st.ssid, "NewFPV_5G");
+        assert_eq!(st.ip, "192.168.2.42");
+        assert_eq!(st.state, "COMPLETED");
+        assert_eq!(
+            parse_android_saved_networks(sample, &st.ssid),
+            vec![SavedNetwork {
+                id: 0,
+                ssid: "NewFPV_5G".into(),
+                current: true,
+                disabled: false,
+            }]
         );
     }
 }

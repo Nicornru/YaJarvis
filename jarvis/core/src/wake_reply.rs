@@ -568,30 +568,56 @@ impl Engine {
         self.cached_wake_reply(profile).map(WakeCue::Voice)
     }
 
-    pub(super) fn play_wake_cue(&self, cue: &WakeCue, engine: &str, opening_at: Instant) {
+    /// `false` — отклик не прозвучал: человек продолжил фразу раньше, чем звук вышел из динамика.
+    pub(super) fn play_wake_cue(&self, cue: &WakeCue, engine: &str, opening_at: Instant, before: &[i16]) -> bool {
         match cue {
-            WakeCue::Voice(sample) => self.play_wake_reply(sample, engine, opening_at),
+            WakeCue::Voice(sample) => return self.play_wake_reply(sample, engine, opening_at, before),
             WakeCue::Alice => {
                 let sound = crate::sounds::load(crate::sounds::Sound::SpotterStart, crate::sounds::NATIVE_RATE);
                 if self.player.start_with_role(sound.rate, crate::bluetooth::AudioRole::SystemSound).is_err() {
-                    return;
+                    return true;
                 }
                 self.player.set_direct(sound.native);
                 self.leds.set(Mode::Listening);
                 if self.player.write(trim_lead(&sound.pcm, sound.rate)).is_ok() {
                     log::info!("Отклик на активацию звуком Алисы за {:.2} с", opening_at.elapsed().as_secs_f64());
+                    if self.phrase_goes_on(before) {
+                        self.player.stop(true);
+                        return false;
+                    }
                     self.player.finish(MAX_REPLY + Duration::from_millis(200));
                 } else {
                     self.player.stop(true);
                 }
             }
         }
+        true
     }
 
-    pub(super) fn play_wake_reply(&self, sample: &voice_preview::Sample, engine: &str, opening_at: Instant) {
+    /// Звук уже отдан динамику, но ещё не слышен (`Player::silent_lead`). Всё, что микрофон ловит в это
+    /// время, сказал человек, и отклик можно снять, пока он не лёг поверх первых слов.
+    fn phrase_goes_on(&self, before: &[i16]) -> bool {
+        let until = Instant::now() + self.player.silent_lead();
+        while Instant::now() < until {
+            {
+                let st = self.st.lock().unwrap();
+                if st.aborted {
+                    return false;
+                }
+                if continues(before, &st.hold) {
+                    log::info!("отклик снят до звука: команда идёт сразу за именем");
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn play_wake_reply(&self, sample: &voice_preview::Sample, engine: &str, opening_at: Instant, preroll: &[i16]) -> bool {
         let before = opening_at.elapsed();
         if self.player.start(sample.rate).is_err() {
-            return;
+            return true;
         }
         let started = opening_at.elapsed();
         if started > Duration::from_millis(600) {
@@ -602,27 +628,24 @@ impl Engine {
         if self.player.write(trim_lead(&sample.pcm, sample.rate)).is_ok() {
             crate::lat::mark("отклик «Да?» (из кеша) готов");
             log::info!("Отклик на активацию из кеша ({engine}) за {:.2} с", opening_at.elapsed().as_secs_f64());
+            if self.phrase_goes_on(preroll) {
+                self.player.stop(true);
+                return false;
+            }
             self.player.finish(MAX_REPLY + Duration::from_millis(200));
         } else {
             self.player.stop(true);
         }
+        true
     }
 }
 
 /// Продолжил ли человек фразу сразу после слова. Одной громкости мало: хвост «…вис» и эхо
 /// комнаты тоже громче фона, но они только затихают, а команда начинается с нарастания.
 pub(super) fn continues(before: &[i16], after: &[i16]) -> bool {
-    const FRAME: usize = super::RATE / 50;
-    const NAME_FRAMES: usize = 50;
     const LOOK_BACK: usize = 12;
-    let level = |f: &[i16]| f.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / f.len() as f32;
-    let mut levels: Vec<f32> = before.rchunks_exact(FRAME).take(NAME_FRAMES).map(level).collect();
-    levels.reverse();
+    let (mut levels, floor) = name_levels(before);
     let start = levels.len();
-    let mut name = levels.clone();
-    name.sort_by(f32::total_cmp);
-    let at = |share: usize| name.get(start * share / 10).copied().unwrap_or(0.0);
-    let floor = (at(1) * 1.8).max(at(9) * 0.15).max(16.0);
     levels.extend(after.chunks_exact(FRAME).map(level));
     let mut run = 0;
     for i in start.max(1)..levels.len() {
@@ -633,6 +656,41 @@ pub(super) fn continues(before: &[i16], after: &[i16]) -> bool {
         }
     }
     false
+}
+
+const FRAME: usize = super::RATE / 50;
+
+fn level(frame: &[i16]) -> f32 {
+    frame.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / frame.len() as f32
+}
+
+/// Громкость последней секунды перед срабатыванием и порог, ниже которого уже тишина.
+fn name_levels(before: &[i16]) -> (Vec<f32>, f32) {
+    const NAME_FRAMES: usize = 50;
+    let mut levels: Vec<f32> = before.rchunks_exact(FRAME).take(NAME_FRAMES).map(level).collect();
+    levels.reverse();
+    let mut name = levels.clone();
+    name.sort_by(f32::total_cmp);
+    let at = |share: usize| name.get(levels.len() * share / 10).copied().unwrap_or(0.0);
+    let floor = (at(1) * 1.8).max(at(9) * 0.15).max(16.0);
+    (levels, floor)
+}
+
+/// Имя узнают, не дослушав: в начале `after` ещё звучит «…ис». Сколько отсчётов до тишины после него.
+/// Модель принимала этот обрывок за вопрос и отвечала «Я здесь, чего хотел» поверх самого вопроса.
+pub(super) fn name_ends(before: &[i16], after: &[i16]) -> usize {
+    const PAUSE: usize = 3;
+    let (levels, floor) = name_levels(before);
+    if levels.iter().rev().take(PAUSE).all(|level| *level <= floor) {
+        return 0; // имя кончилось до срабатывания, дальше говорят уже нам
+    }
+    let mut quiet = 0;
+    let mut end = 0;
+    for (i, frame) in after.chunks_exact(FRAME).enumerate() {
+        quiet = if level(frame) > floor { end = i + 1; 0 } else { quiet + 1 };
+        if quiet == PAUSE { break; }
+    }
+    end * FRAME
 }
 
 /// Голоса моделей начинают запись с тишины (до 0.3 с): отрезаем её, оставляя 10 мс до звука.
@@ -682,6 +740,27 @@ mod tests {
         let mut click = [5.0; 12];
         click[6] = 300.0;
         assert!(!continues(&name(200.0), &sound(click)));
+    }
+
+    #[test]
+    fn the_end_of_the_name_is_found_and_a_pause_is_not_touched() {
+        // Сработали на «Джарв», «ис» ещё впереди: 29.12.2026 Макс, громкость по записи own16.
+        let mut early = vec![4.0; 30];
+        early.extend([72.0, 86.0, 122.0, 160.0, 186.0, 296.0, 422.0, 586.0, 456.0, 329.0, 258.0, 248.0, 259.0, 239.0, 265.0, 309.0, 334.0, 378.0, 395.0, 331.0]);
+        let after = sound([191.0, 246.0, 274.0, 220.0, 165.0, 109.0, 77.0, 45.0, 34.0, 25.0, 23.0, 14.0]);
+        assert_eq!(name_ends(&sound(early.clone()), &after), 7 * FRAME);
+        assert!(!continues(&sound(early), &after), "это всё ещё имя, а не команда");
+        // Имя кончилось до срабатывания, а дальше тишина: трогать нечего.
+        assert_eq!(name_ends(&name(200.0), &sound([4.0; 12])), 0);
+        assert_eq!(name_ends(&name(200.0), &[]), 0);
+        // Что было до, неизвестно: вопрос отдаём второй модели как есть.
+        assert_eq!(name_ends(&[], &sound([700.0; 12])), 0);
+        let mut paused = name(200.0);
+        paused.extend(sound([5.0; 4]));
+        assert_eq!(name_ends(&paused, &sound([90.0, 150.0, 170.0])), 0, "после паузы говорят уже нам");
+        // Вопрос после паузы не задет.
+        let later = sound([60.0, 40.0, 5.0, 5.0, 5.0, 5.0, 90.0, 150.0]);
+        assert_eq!(name_ends(&name(200.0), &later), 2 * FRAME);
     }
 
     #[test]

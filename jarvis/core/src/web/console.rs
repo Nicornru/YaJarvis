@@ -356,7 +356,7 @@ fn ssh_client() -> Option<&'static str> {
 
 #[cfg(unix)]
 fn pick_shell() -> &'static str {
-    for path in ["/bin/sh", "/bin/ash"] {
+    for path in ["/bin/sh", "/system/bin/sh", "/bin/ash"] {
         if std::path::Path::new(path).exists() {
             return path;
         }
@@ -497,16 +497,35 @@ fn spawn_pty_session(
     } else {
         cmd.arg("-i");
     }
+    let android = crate::hardware::is_android();
+    let home_dir = if android { cwd_str.as_str() } else { "/root" };
+    let path_env = if android {
+        let cur = std::env::var("PATH").unwrap_or_default();
+        if cur.is_empty() {
+            "/system/bin:/vendor/bin:/bin".to_string()
+        } else {
+            format!("/system/bin:/vendor/bin:/bin:{cur}")
+        }
+    } else {
+        std::env::var("PATH").unwrap_or_default()
+    };
     cmd.current_dir(&cwd)
         .env("TERM", "xterm-256color")
         .env("COLORTERM", "truecolor")
-        .env("HOME", "/root")
+        .env("HOME", home_dir)
         .env("LANG", "C.UTF-8")
         .env("LC_ALL", "C.UTF-8")
         .env("PS1", "\\[\\033[1;32m\\]\\u@\\h\\[\\033[0m\\]:\\[\\033[1;34m\\]\\w\\[\\033[0m\\]\\$ ")
         .stdin(Stdio::from(slave_file))
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    if !path_env.is_empty() {
+        cmd.env("PATH", path_env);
+    }
+    if android {
+        cmd.env("ANDROID_ROOT", "/system")
+            .env("ANDROID_DATA", "/data");
+    }
 
     unsafe {
         cmd.pre_exec(|| {

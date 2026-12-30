@@ -1237,6 +1237,12 @@ impl Tools {
                 Err(why) => format!("Не получилось: {why}."),
             };
         }
+        if name == "show_mood" && field("mood") == "all" {
+            return match crate::led::show_all_moods() {
+                Ok(()) => "Показываю все эмоции по очереди, полминуты. Скажи об этом одной короткой фразой.".into(),
+                Err(why) => format!("Не показано: {why}. Продолжай отвечать."),
+            };
+        }
         if name == "show_mood" {
             let Some(mood) = crate::led_face::Mood::parse(&field("mood")) else {
                 return "Неизвестное настроение. Доступны: angry, kind, meh, happy, sad, surprised, love, laugh, sleepy.".into();

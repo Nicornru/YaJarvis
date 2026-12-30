@@ -129,15 +129,95 @@ fn memory(text:&str)->(u64,u64){
 }
 fn wireless(text:&str)->i32{
     text.lines().find_map(|line|{let f:Vec<_>=line.split_whitespace().collect();if f.len()<4 || !f[0].ends_with(':'){return None;}
-        let mut dbm=f[3].trim_end_matches('.').parse::<i32>().ok()?;if (129..=255).contains(&dbm){dbm-=256;}
+        let mut dbm=f[3].trim_end_matches('.').parse::<i32>().ok()?;
+        if (129..=255).contains(&dbm){dbm-=256;}
+        else if (1..=100).contains(&dbm){dbm-=100;}
         (-120..0).contains(&dbm).then_some(dbm)
     }).unwrap_or(0)
 }
 fn rssi(text:&str)->i32{text.lines().find_map(|line|{let n=line.trim().strip_prefix("RSSI=")?.parse::<i32>().ok()?;(-119..0).contains(&n).then_some(n)}).unwrap_or(0)}
+fn temperature_c(raw: &str) -> f64 {
+    let Ok(value) = raw.trim().parse::<f64>() else { return 0.0 };
+    if !value.is_finite() { return 0.0; }
+    // Allwinner soc_thermal reports degrees, most other drivers millidegrees.
+    let c = if value >= 1000.0 { value / 1000.0 } else { value };
+    if c > 0.0 && c <= 150.0 { c } else { 0.0 }
+}
+fn associated_signal(dump: &str) -> i32 {
+    let mut associated = false;
+    let mut signal = 0;
+    for line in dump.lines() {
+        if line.starts_with("BSS ") {
+            if associated { break; }
+            associated = line.trim_end().ends_with("-- associated");
+        } else if associated {
+            let field = line.trim();
+            if let Some(raw) = field.strip_prefix("signal:") {
+                if let Some(v) = raw.trim().strip_suffix(" dBm").and_then(|s| s.parse::<f64>().ok())
+                    && (-120.0..-2.0).contains(&v) {
+                    signal = v.round() as i32;
+                }
+            } else if let Some(age) = field.strip_prefix("last seen:")
+                && age.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()).is_some_and(|ms| ms > 120_000) {
+                return 0;
+            }
+        }
+    }
+    signal
+}
+pub(crate) fn parse_dumpsys_wifi_rssi(text: &str) -> i32 {
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.starts_with("mWifiInfo") {
+            continue;
+        }
+        if let Some(after) = t.split("RSSI:").nth(1)
+            && let Some(n) = after
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+            && (-119..0).contains(&n)
+        {
+            return n;
+        }
+    }
+    0
+}
+
 async fn wifi_fallback()->i32{
     #[cfg(target_os="linux")]
-    if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("wpa_cli").args(["-i","wlan0","signal_poll"]).kill_on_drop(true).output()).await {
-        if out.status.success(){return rssi(&String::from_utf8_lossy(&out.stdout));}
+    {
+        if crate::hardware::is_android() {
+            let bin = ["/system/bin/dumpsys", "/bin/dumpsys"]
+                .into_iter()
+                .find(|p| Path::new(p).exists())
+                .unwrap_or("dumpsys");
+            if let Ok(Ok(out)) = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::process::Command::new(bin).arg("wifi").kill_on_drop(true).output(),
+            ).await
+                && out.status.success()
+            {
+                let value = parse_dumpsys_wifi_rssi(&String::from_utf8_lossy(&out.stdout));
+                if value != 0 { return value; }
+            }
+            // tulip-d1: both WEXT and "iw link" can stick at -2 dBm.
+            // Read the cached association only, never trigger a radio scan.
+            if Path::new("/system/bin/iw").is_file()
+                && let Ok(Ok(out)) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::process::Command::new("/system/bin/iw")
+                        .args(["dev", "wlan0", "scan", "dump"]).kill_on_drop(true).output(),
+                ).await
+                && out.status.success()
+            {
+                return associated_signal(&String::from_utf8_lossy(&out.stdout));
+            }
+            return 0;
+        }
+        if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("wpa_cli").args(["-i","wlan0","signal_poll"]).kill_on_drop(true).output()).await {
+            if out.status.success(){return rssi(&String::from_utf8_lossy(&out.stdout));}
+        }
     }
     0
 }
@@ -150,8 +230,10 @@ fn read(data:&Path)->(System,Option<Cpu>){
     let file=|path:&str|std::fs::read_to_string(path).unwrap_or_default();
     let (total,available)=memory(&file("/proc/meminfo"));let (free,disk)=disk(data);
     let first=|text:String|text.split_whitespace().next().and_then(|v|v.parse::<f64>().ok()).filter(|n|n.is_finite()&&*n>=0.0).unwrap_or(0.0);
-    let temperature=file("/sys/class/thermal/thermal_zone0/temp").trim().parse::<f64>().ok().filter(|n|n.is_finite()&&*n>0.0).unwrap_or(0.0)/1000.0;
-    let sys=System{temp_c:temperature,mem_total_mb:total,mem_avail_mb:available,load1:first(file("/proc/loadavg")),wifi_dbm:wireless(&file("/proc/net/wireless")),uptime_s:first(file("/proc/uptime")) as u64,disk_free_mb:free,disk_total_mb:disk};
+    let temperature=temperature_c(&file("/sys/class/thermal/thermal_zone0/temp"));
+    let mut wifi_dbm=wireless(&file("/proc/net/wireless"));
+    if wifi_dbm == -2 && Path::new("/system/bin/iw").is_file() { wifi_dbm = 0; }
+    let sys=System{temp_c:temperature,mem_total_mb:total,mem_avail_mb:available,load1:first(file("/proc/loadavg")),wifi_dbm,uptime_s:first(file("/proc/uptime")) as u64,disk_free_mb:free,disk_total_mb:disk};
     let mut cpu=cpu_times(&file("/proc/stat"),&file("/proc/self/stat"));
     if let Some(sample)=cpu.as_mut() {
         sample.mem_pct=resident_percent(&file("/proc/self/status"),total);
@@ -169,10 +251,27 @@ fn disk(path:&Path)->(u64,u64){
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn realtek_and_tulip_wifi_and_thermal() {
+        assert_eq!(wireless("wlan0: 0000 85. 64. 0.\n"), -36);
+        assert_eq!(wireless("wlan0: 0000 0. 0. 0.\n"), 0);
+        assert_eq!(temperature_c("38\n"), 38.0);
+        assert_eq!(temperature_c("38500"), 38.5);
+        for bad in ["NaN", "-1000", "999", ""] {
+            assert_eq!(temperature_c(bad), 0.0);
+        }
+        let dump = "BSS one\n signal: -24.00 dBm\nBSS two(on wlan0) -- associated\n signal: -47.00 dBm\n last seen: 7320 ms ago\nBSS three\n signal: -80.00 dBm";
+        assert_eq!(associated_signal(dump), -47);
+        assert_eq!(associated_signal(&dump.replace("7320", "130000")), 0);
+        assert_eq!(associated_signal(&dump.replace("-- associated", "")), 0);
+        assert_eq!(associated_signal(&dump.replace("-47.00", "-2")), 0);
+    }
     #[test]fn linux_readings_handle_old_kernels_and_guest_ticks(){
         assert_eq!(memory("MemTotal: 262144 kB\nMemAvailable: 32768 kB\nMemFree: 100 kB\n"),(256,32));
         assert_eq!(memory("MemTotal: 262144 kB\nMemFree: 16384 kB\nBuffers: 1024 kB\nCached: 16384 kB\nSReclaimable: 2048 kB\nShmem: 3072 kB\n"),(256,32));
         assert_eq!(wireless("wlan0: 0000 60. -50. -256\n"),-50);assert_eq!(wireless("wlan0: 0000 60. 207. -256\n"),-49);assert_eq!(rssi("FAIL\nRSSI=-61\n"),-61);assert_eq!(rssi("RSSI=-999"),0);
+        assert_eq!(parse_dumpsys_wifi_rssi("mWifiInfo SSID: NewFPV_5G, Supplicant state: COMPLETED, RSSI: -40, Link speed: 866Mbps\n"), -40);
+        assert_eq!(parse_dumpsys_wifi_rssi("mWifiInfo SSID: none, RSSI: -127\n"), 0);
         let own="1 (odd ) worker) R 0 0 0 0 0 0 0 0 0 0 12 8";
         let first=cpu_times("cpu 20 2 3 70 5 0 0 0 9 1\n",own).unwrap();assert_eq!((first.busy,first.total,first.own),(25,100,20));
         assert_eq!(cpu_delta(Cpu{busy:75,total:200,own:30,..Default::default()},first),(50.0,10.0));assert_eq!(cpu_delta(Cpu{busy:0,total:1,own:0,..Default::default()},first),(0.0,0.0));

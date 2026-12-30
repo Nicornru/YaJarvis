@@ -12,7 +12,18 @@ pub fn ready() -> bool {
     if !cfg!(target_os = "linux") {
         return true;
     }
-    crate::clock_sync::is_set() && std::fs::read_to_string("/proc/net/route").map_or(true, |table| has_default_route(&table))
+    if !crate::clock_sync::is_set() {
+        return false;
+    }
+    let route_ok = std::fs::read_to_string("/proc/net/route")
+        .map_or(true, |table| has_default_route(&table));
+    route_ok || has_udp_route()
+}
+
+fn has_udp_route() -> bool {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| s.connect("1.1.1.1:53"))
+        .is_ok()
 }
 
 fn has_default_route(table: &str) -> bool {

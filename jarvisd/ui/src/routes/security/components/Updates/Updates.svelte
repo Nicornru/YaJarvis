@@ -15,6 +15,8 @@
     ["auto", "Ядро Джарвиса", "Новая версия ставится сама, Джарвис перезапускается за 20 секунд"],
     ["auto_official", "Официальные плагины", "Погода, музыка, умный дом и другие плагины YaJarvis"],
   ];
+  let canSelfUpdate = $derived(update?.self_update !== false);
+  let autoItems = $derived(canSelfUpdate ? AUTO : AUTO.filter(([key]) => key !== "auto"));
   let releasesUrl = $derived(
     update?.repo ? `https://github.com/${update.repo}/releases` : "https://github.com/newfpv/YaJarvis/releases"
   );
@@ -123,11 +125,13 @@
               {@html icon("refresh")}
               {pending === "check" ? "Проверяю…" : "Проверить"}
             </button>
-            <label class={["btn ghost upd-file", styles.file]} data-tip={`Поставить файл ${update.asset} с компьютера`}>
-              {@html icon("upload")}
-              Файлом…
-              <input type="file" disabled={!!pending} onchange={installFile}>
-            </label>
+            {#if canSelfUpdate}
+              <label class={["btn ghost upd-file", styles.file]} data-tip={`Поставить файл ${update.asset} с компьютера`}>
+                {@html icon("upload")}
+                Файлом…
+                <input type="file" disabled={!!pending} onchange={installFile}>
+              </label>
+            {/if}
             <a class="btn ghost" href={releasesUrl} target="_blank" rel="noopener noreferrer" data-tip="Все релизы на GitHub">
               GitHub {@html icon("ext")}
             </a>
@@ -143,7 +147,11 @@
             {/if}
             {#if update.checked}<span>· проверено {update.checked}</span>{/if}
           </small>
-          <small>Через «Файлом…» можно установить новую сборку или откатиться на прошлую версию (скачайте <span class="mono">{update.asset}</span> из релизов GitHub).</small>
+          {#if canSelfUpdate}
+            <small>Через «Файлом…» можно установить новую сборку или откатиться на прошлую версию (скачайте <span class="mono">{update.asset}</span> из релизов GitHub).</small>
+          {:else}
+            <small>На Android ядро обновляется вручную (заменой <span class="mono">jarvisd</span>) — скачайте <span class="mono">{update.asset}</span> из релизов GitHub.</small>
+          {/if}
         </div>
 
         {#if update.error}
@@ -153,10 +161,14 @@
         {#if update.available}
           <div class="f">
             <label for="upd-install">Доступна версия {update.latest}</label>
-            <button id="upd-install" class="btn primary" type="button" disabled={!!pending} onclick={install}>
-              {pending === "install" ? "Скачиваю…" : `Обновить до ${update.latest}`}
-            </button>
-            <small>Обновление по воздуху · <a href={releaseUrl} target="_blank" rel="noopener noreferrer">Страница релиза ↗</a></small>
+            {#if canSelfUpdate}
+              <button id="upd-install" class="btn primary" type="button" disabled={!!pending} onclick={install}>
+                {pending === "install" ? "Скачиваю…" : `Обновить до ${update.latest}`}
+              </button>
+              <small>Обновление по воздуху · <a href={releaseUrl} target="_blank" rel="noopener noreferrer">Страница релиза ↗</a></small>
+            {:else}
+              <small>На Android самообновление ядра недоступно — скачайте и замените <span class="mono">jarvisd</span> вручную · <a href={releaseUrl} target="_blank" rel="noopener noreferrer">Страница релиза ↗</a></small>
+            {/if}
           </div>
         {/if}
 
@@ -178,7 +190,7 @@
             onchange={setCheck} />
           <small>{update.repo ? "Раз в 6 часов колонка смотрит GitHub и показывает на главной, что вышло." : "Укажите репозиторий обновлений или выберите файл с компьютера."}</small>
         </div>
-        {#each AUTO as [key, title, hint] (key)}
+        {#each autoItems as [key, title, hint] (key)}
           <div class="f">
             <label for={"upd-" + key}>{title}</label>
             <SettingSelect id={"upd-" + key} label={title} value={!!update.check && !!update[key]} disabled={!!pending}

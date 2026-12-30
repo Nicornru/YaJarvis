@@ -466,6 +466,9 @@ pub(crate) async fn execute_sale_prep(
 
     #[cfg(target_os = "linux")]
     {
+        if crate::hardware::is_android() {
+            return bad("На Станции Макс (Android) используйте штатный сброс настроек колонки.");
+        }
         if !Path::new("/sbin/reboot").exists() {
             return bad("Команда /sbin/reboot не найдена");
         }
@@ -558,6 +561,9 @@ pub(crate) async fn execute_alice_rebind(
 
     #[cfg(target_os = "linux")]
     {
+        if crate::hardware::is_android() {
+            return bad("На Станции Макс (Android) используйте штатный сброс настроек колонки.");
+        }
         if !Path::new("/sbin/reboot").exists() {
             return bad("Команда /sbin/reboot не найдена");
         }

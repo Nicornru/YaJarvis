@@ -37,8 +37,25 @@ impl From<String> for OpenError {
     }
 }
 
+pub const TTY_MAX: &str = "/dev/ttyS4";
+
 pub fn is_station2() -> bool {
     crate::hardware::station_model().id == "station2"
+}
+
+fn select_zigbee_tty(model_id: &str, max_tty_exists: bool) -> &'static str {
+    if model_id == "max" || (model_id == "duomax" && max_tty_exists) {
+        TTY_MAX
+    } else {
+        TTY
+    }
+}
+
+pub fn zigbee_tty() -> &'static str {
+    select_zigbee_tty(
+        crate::hardware::station_model().id,
+        std::path::Path::new(TTY_MAX).exists(),
+    )
 }
 
 /// Модуль Zigbee есть на этой колонке.
@@ -46,15 +63,24 @@ pub fn hardware_present() -> bool {
     if is_station2() {
         return cfg!(target_os = "linux") && std::path::Path::new(TTY_STATION2).exists();
     }
-    std::path::Path::new(GPIO_RESET).exists() && std::path::Path::new(TTY).exists()
+    let tty = zigbee_tty();
+    std::path::Path::new(GPIO_RESET).exists() && std::path::Path::new(tty).exists()
 }
 
-/// Прошивка Алисы (maind) держит модуль — тогда наш координатор не запускаем.
+/// Прошивка Алисы (maind / com.yandex.io.sdk) держит модуль — тогда наш координатор не запускаем.
 pub fn alice_owns_radio() -> bool {
     let Ok(dir) = std::fs::read_dir("/proc") else { return false };
     dir.flatten().any(|e| {
-        e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-            && std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "maind")
+        if !e.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) {
+            return false;
+        }
+        if std::fs::read_to_string(e.path().join("comm")).is_ok_and(|c| c.trim() == "maind") {
+            return true;
+        }
+        crate::hardware::is_android()
+            && std::fs::read(e.path().join("cmdline")).is_ok_and(|raw| {
+                raw.split(|&b| b == 0).next() == Some(b"com.yandex.io.sdk")
+            })
     })
 }
 
@@ -346,7 +372,8 @@ impl Coordinator {
             // Один сеанс ASH начинается со сброса NCP. Не повторяем его в цикле.
             return station2::open(sink).map_err(|text| OpenError { text, again: false });
         }
-        let port = hci::serial::Serial::open(TTY, false).map_err(|e| format!("{TTY}: {e}"))?;
+        let tty = zigbee_tty();
+        let port = hci::serial::Serial::open(tty, false).map_err(|e| format!("{tty}: {e}"))?;
         Ok(Self::start(Arc::new(port), sink, true)?)
     }
 
@@ -1165,5 +1192,14 @@ mod tests {
         let e = parse_simple_desc(&d, 1).unwrap();
         assert_eq!(e.profile, 0x0104);
         assert_eq!(e.inputs, vec![0x0000, 0x0006]);
+    }
+
+    #[test]
+    fn zigbee_tty_selects_max_and_duomax() {
+        assert_eq!(select_zigbee_tty("max", false), TTY_MAX);
+        assert_eq!(select_zigbee_tty("max", true), TTY_MAX);
+        assert_eq!(select_zigbee_tty("duomax", true), TTY_MAX);
+        assert_eq!(select_zigbee_tty("duomax", false), TTY);
+        assert_eq!(select_zigbee_tty("midi", true), TTY);
     }
 }

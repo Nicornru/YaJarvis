@@ -1,0 +1,842 @@
+//! Винил-режим: кольцо колонки становится пластинкой. Крутят кольцо — музыка идёт под рукой
+//! вперёд или назад с той же скоростью, отпустили — пластинка раскручивается и играет дальше.
+//!
+//! `Deck` стоит в потоке музыки всегда. Пока кольцо не трогали, он отдаёт звук отсчёт в отсчёт.
+//! Кольцо слушаем только в самом режиме и забираем себе целиком: иначе оно заодно меняло бы громкость.
+
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::{Duration, Instant},
+};
+
+const RATE: f64 = 48_000.0;
+/// Сколько музыки помним за спиной: дальше назад не отмотать.
+const KEEP: usize = 30 * RATE as usize;
+/// Столько отдаём за раз под рукой: 5 мс, чтобы звук сразу шёл за кольцом.
+const BLOCK: usize = 240;
+/// Кусок без руки: кадр mp3 проходит целиком, как без пластинки.
+const WHOLE: usize = 4 * 1152;
+/// Кольцо замерло — рука ещё держит пластинку, потом отпускает.
+const HOLD: f64 = 0.17 * RATE;
+/// Раскрутка после руки (момент мотора), постоянная времени.
+const SPIN_UP: f64 = 0.085 * RATE;
+/// Плавный возврат скорости после толчка вперёд.
+const COAST_DOWN: f64 = 0.065 * RATE;
+/// Скорость сглажена, иначе каждый щелчок кольца слышен.
+const INERTIA: f64 = 0.0038 * RATE;
+/// Быстрее пластинку рукой не разогнать.
+const FASTEST: f64 = 8.0;
+/// Первый шаг: темп руки ещё неизвестен.
+const FIRST_STEP: f64 = 0.042 * RATE;
+const SLOWEST_STEP: f64 = 0.16 * RATE;
+const QUICKEST_STEP: f64 = 0.008 * RATE;
+/// Шорох иглы под рукой.
+const NEEDLE: f32 = 0.026;
+/// Плавный вход/выход аналоговой окраски винила (~30 мс), без щелчков.
+const ENV_STEP: f32 = 1.0 / (0.03 * RATE as f32);
+
+pub type Frame = (f32, f32);
+
+/// Снимок состояния пластинки для экрана и кольца.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Visual {
+    pub turn: f64,
+    pub speed: f64,
+    pub touched: bool,
+    pub fade: f64,
+}
+
+impl Visual {
+    pub const fn steady(turn: f64) -> Self {
+        Self { turn, speed: 1.0, touched: false, fade: 1.0 }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Platter {
+    /// Крутится сама, скорость ровно единица.
+    Free,
+    /// Рука держит или тянет пластинку (назад или скретч туда-обратно).
+    Hand,
+    /// Подкрутка по ходу пластинки: скорость прибавляется поверх 1.0x без торможения в тишину.
+    Nudge,
+    SpinUp,
+}
+
+pub struct Deck {
+    music: VecDeque<Frame>,
+    head: f64,
+    platter: Platter,
+    speed: f64,
+    /// Куда рука уже довела пластинку и за сколько отсчётов туда доехать.
+    target: f64,
+    travel: f64,
+    since_step: f64,
+    noise: u32,
+    hiss: (f32, f32),
+    /// Аналоговый фильтр при торможении/разгоне, акцент иглы при скретче и мягкий треск.
+    lp: (f32, f32),
+    bp_fast: (f32, f32),
+    bp_slow: (f32, f32),
+    crackle_env: f32,
+    crackle_sign: f32,
+    active: bool,
+    active_env: f32,
+    prev_speed_sign: i8,
+    keep: usize,
+    /// Сколько музыки уже забыто: вместе с `head` даёт место на пластинке.
+    forgotten: f64,
+}
+
+impl Deck {
+    /// `remembers` — у колонки есть кольцо. Остальным хранить прошлое незачем.
+    pub fn new(remembers: bool) -> Self {
+        Self {
+            music: VecDeque::new(),
+            head: 0.0,
+            platter: Platter::Free,
+            speed: 1.0,
+            target: 0.0,
+            travel: 0.0,
+            since_step: 0.0,
+            noise: 0x9e37_79b9,
+            hiss: (0.0, 0.0),
+            lp: (0.0, 0.0),
+            bp_fast: (0.0, 0.0),
+            bp_slow: (0.0, 0.0),
+            crackle_env: 0.0,
+            crackle_sign: 1.0,
+            active: false,
+            active_env: 0.0,
+            prev_speed_sign: 1,
+            keep: if remembers { KEEP } else { 0 },
+            forgotten: 0.0,
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        if self.keep > 0 {
+            self.active = active;
+        }
+    }
+
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    pub fn push(&mut self, music: &[Frame]) {
+        let old = (self.head as usize).saturating_sub(self.keep).min(self.music.len());
+        if old > 0 {
+            self.music.drain(..old);
+            self.head -= old as f64;
+            self.target -= old as f64;
+            self.forgotten += old as f64;
+        }
+        self.music.extend(music);
+    }
+
+    /// На сколько звук отстал от уже полученной музыки, в секундах.
+    pub fn behind(&self) -> f64 {
+        (self.music.len() as f64 - self.head).max(0.0) / RATE
+    }
+
+    /// Место на пластинке, в секундах музыки.
+    pub fn place(&self) -> f64 {
+        (self.forgotten + self.head) / RATE
+    }
+
+    /// Рука на пластинке: звук должен идти за ней без запаса.
+    pub fn touched(&self) -> bool {
+        self.platter != Platter::Free
+    }
+
+    /// `seconds` — на сколько музыки повернули, со знаком.
+    pub fn turn(&mut self, seconds: f64) {
+        if !seconds.is_finite() || seconds == 0.0 || self.keep == 0 {
+            return;
+        }
+        if seconds > 0.0 && self.platter != Platter::Hand {
+            let pace = if self.platter == Platter::Nudge {
+                self.since_step.clamp(QUICKEST_STEP, SLOWEST_STEP)
+            } else {
+                FIRST_STEP
+            };
+            self.platter = Platter::Nudge;
+            self.target = self.head + pace + seconds * RATE;
+            self.travel = pace * 1.15;
+            self.since_step = 0.0;
+            return;
+        }
+        let pace = if self.platter == Platter::Hand {
+            self.since_step.clamp(QUICKEST_STEP, SLOWEST_STEP)
+        } else {
+            self.platter = Platter::Hand;
+            self.target = self.head;
+            FIRST_STEP
+        };
+        self.target = (self.target + seconds * RATE).max(0.0);
+        self.travel = pace * 1.15;
+        self.since_step = 0.0;
+    }
+
+    /// Следующий кусок звука. Пусто — нужна новая музыка.
+    pub fn play(&mut self, out: &mut Vec<Frame>) -> bool {
+        out.clear();
+        if self.platter == Platter::Free && !self.active && self.active_env <= 0.0 {
+            let from = self.head as usize;
+            let to = self.music.len().min(from + WHOLE);
+            out.extend(self.music.range(from..to));
+            self.head = to as f64;
+            return !out.is_empty();
+        }
+        for _ in 0..BLOCK {
+            let Some(frame) = self.step() else { break };
+            out.push(frame);
+        }
+        !out.is_empty()
+    }
+
+    fn step_env(&mut self) {
+        let goal = if self.active { 1.0 } else { 0.0 };
+        if self.active_env < goal {
+            self.active_env = (self.active_env + ENV_STEP).min(1.0);
+        } else if self.active_env > goal {
+            self.active_env = (self.active_env - ENV_STEP).max(0.0);
+        }
+    }
+
+    fn soft_clip(x: f32) -> f32 {
+        let ax = x.abs();
+        if ax <= 0.82 {
+            x
+        } else {
+            let over = (ax - 0.82) / 0.18;
+            x.signum() * (0.82 + 0.18 * over / (1.0 + over))
+        }
+    }
+
+    fn next_rand(&mut self) -> f32 {
+        self.noise ^= self.noise << 13;
+        self.noise ^= self.noise >> 17;
+        self.noise ^= self.noise << 5;
+        self.noise as f32 / u32::MAX as f32 * 2.0 - 1.0
+    }
+
+    fn crackle(&mut self) -> f32 {
+        // ~2.5 лёгких щелчка пыли в секунду + еле слышная тёплая канавка.
+        if (self.noise & 0xFFFF) < 4 {
+            let mag = 0.010 + (self.next_rand().abs() * 0.014);
+            self.crackle_env = mag;
+            self.crackle_sign = if (self.noise & 1) == 0 { 1.0 } else { -1.0 };
+        }
+        let pop = self.crackle_env * self.crackle_sign;
+        self.crackle_env *= 0.86;
+        if self.crackle_env < 1e-5 {
+            self.crackle_env = 0.0;
+        }
+        let groove = self.needle() * 0.0022;
+        pop + groove
+    }
+
+    fn step(&mut self) -> Option<Frame> {
+        self.step_env();
+        if self.platter == Platter::Free {
+            let idx = self.head as usize;
+            if idx >= self.music.len() {
+                return None;
+            }
+            let mut frame = self.music[idx];
+            self.head = (idx + 1) as f64;
+            if self.active_env > 0.0005 {
+                let texture = self.crackle() * self.active_env;
+                frame.0 = Self::soft_clip(frame.0 + texture);
+                frame.1 = Self::soft_clip(frame.1 + texture);
+                self.lp = frame;
+            }
+            return Some(frame);
+        }
+
+        let (goal, inertia) = match self.platter {
+            Platter::Hand if self.travel > 0.0 => {
+                let speed = (self.target - self.head) / self.travel.max(INERTIA);
+                (speed.clamp(-FASTEST, FASTEST), INERTIA)
+            }
+            Platter::Hand => (0.0, INERTIA),
+            Platter::Nudge if self.travel > 0.0 => {
+                let speed = (self.target - self.head) / self.travel.max(INERTIA);
+                (speed.clamp(1.05, FASTEST), INERTIA)
+            }
+            Platter::Nudge => (1.0, COAST_DOWN),
+            Platter::SpinUp if self.speed > 1.0 => (1.0, COAST_DOWN),
+            _ => (1.0, SPIN_UP),
+        };
+        let speed = self.speed + (goal - self.speed) / inertia;
+        // Дальше полученной музыки не уехать: ждём, пока поток принесёт ещё.
+        if self.head + speed.max(0.0) + 3.0 >= self.music.len() as f64 {
+            return None;
+        }
+        let cur_sign: i8 = if speed < -0.05 { -1 } else if speed > 0.05 { 1 } else { 0 };
+        let flipped = cur_sign != 0 && self.prev_speed_sign != 0 && cur_sign != self.prev_speed_sign;
+        if cur_sign != 0 {
+            self.prev_speed_sign = cur_sign;
+        }
+        self.speed = speed;
+        let next = (self.head + speed).max(0.0);
+        let mut frame = self.sample(self.head, next);
+        self.head = next;
+        let drag = speed.abs();
+
+        // Динамический тёплый фильтр: при торможении к нулю верх мягко темнеет, как на ленте/виниле.
+        let lp_alpha = if drag < 0.94 {
+            (0.12 + 0.88 * (drag / 0.94)).clamp(0.12, 1.0) as f32
+        } else {
+            1.0
+        };
+        self.lp.0 += (frame.0 - self.lp.0) * lp_alpha;
+        self.lp.1 += (frame.1 - self.lp.1) * lp_alpha;
+        frame = self.lp;
+
+        // Акцент середины картриджа при активном скретче/ускорении.
+        let scratch_amt = (speed - 1.0).abs().max(if speed < 0.0 { 1.0 } else { 0.0 });
+        if scratch_amt > 0.25 {
+            self.bp_fast.0 += (frame.0 - self.bp_fast.0) * 0.34;
+            self.bp_fast.1 += (frame.1 - self.bp_fast.1) * 0.34;
+            self.bp_slow.0 += (frame.0 - self.bp_slow.0) * 0.12;
+            self.bp_slow.1 += (frame.1 - self.bp_slow.1) * 0.12;
+            let k = ((scratch_amt - 0.25) / 2.2).clamp(0.0, 1.0) as f32 * 0.28;
+            frame.0 += (self.bp_fast.0 - self.bp_slow.0) * k;
+            frame.1 += (self.bp_fast.1 - self.bp_slow.1) * k;
+        }
+
+        // Головка отдаёт звук по скорости канавки: медленно — тише, но плотно; стоит — тишина.
+        let level = drag.powf(0.45).min(1.0) as f32;
+        frame.0 *= level;
+        frame.1 *= level;
+
+        if self.active_env > 0.0005 {
+            let tex = self.crackle() * self.active_env;
+            frame.0 += tex;
+            frame.1 += tex;
+        }
+
+        if matches!(self.platter, Platter::Hand | Platter::Nudge) {
+            // Когда пластинка стоит под рукой, игла не движется по канавке — тишина.
+            let scrape = if self.platter == Platter::Nudge {
+                (speed - 1.0).abs().min(3.5) as f32 * NEEDLE
+            } else {
+                drag.min(3.5) as f32 * NEEDLE
+            };
+            let transient = if flipped { 0.035 } else { 0.0 };
+            let hiss = self.needle() * (scrape + transient);
+            frame.0 += hiss;
+            frame.1 += hiss;
+            self.travel -= 1.0;
+            self.since_step += 1.0;
+            if self.platter == Platter::Nudge && self.travel <= 0.0 {
+                self.platter = Platter::SpinUp;
+            } else if self.platter == Platter::Hand && self.since_step > HOLD {
+                self.platter = Platter::SpinUp;
+            }
+        } else if (self.speed - 1.0).abs() < 0.002 {
+            self.platter = Platter::Free;
+            self.speed = 1.0;
+            self.head = self.head.round();
+        }
+        frame.0 = Self::soft_clip(frame.0);
+        frame.1 = Self::soft_clip(frame.1);
+        Some(frame)
+    }
+
+    /// Звук между двумя положениями иглы. Быстрее обычного — среднее по пройденной канавке,
+    /// иначе верх сворачивается в свист.
+    fn sample(&self, from: f64, to: f64) -> Frame {
+        let taps = (to - from).abs().ceil().clamp(1.0, FASTEST) as usize;
+        let mut sum = (0.0, 0.0);
+        for tap in 0..taps {
+            let frame = self.at(from + (to - from) * tap as f64 / taps as f64);
+            sum = (sum.0 + frame.0, sum.1 + frame.1);
+        }
+        (sum.0 / taps as f32, sum.1 / taps as f32)
+    }
+
+    fn at(&self, pos: f64) -> Frame {
+        let index = pos.floor();
+        let t = (pos - index) as f32;
+        let get = |shift: isize| {
+            let i = (index as isize + shift).clamp(0, self.music.len() as isize - 1);
+            self.music[i as usize]
+        };
+        let curve = |a: f32, b: f32, c: f32, d: f32| {
+            b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+        };
+        let (a, b, c, d) = (get(-1), get(0), get(1), get(2));
+        (curve(a.0, b.0, c.0, d.0), curve(a.1, b.1, c.1, d.1))
+    }
+
+    fn needle(&mut self) -> f32 {
+        let white = self.next_rand();
+        self.hiss.0 += (white - self.hiss.0) * 0.45;
+        self.hiss.1 += (self.hiss.0 - self.hiss.1) * 0.08;
+        self.hiss.0 - self.hiss.1
+    }
+}
+
+/// Режим включён: сколько музыки в одном щелчке кольца и когда выключиться самому.
+struct Mode {
+    generation: u64,
+    step: f64,
+    idle: Duration,
+    last: Instant,
+    turned: f64,
+}
+
+static MODE: Mutex<Option<Mode>> = Mutex::new(None);
+static SHOW: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Кого разбудить, когда режим включился: рисунок пластинки.
+pub fn on_start(show: impl Fn() + Send + Sync + 'static) {
+    let _ = SHOW.set(Box::new(show));
+}
+
+fn mode() -> MutexGuard<'static, Option<Mode>> {
+    MODE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Оборот пластинки 33⅓ длится 1,8 с.
+const TURN: f64 = 1.8;
+/// У кольца Макса 24 щелчка на оборот.
+pub const STEP: f64 = TURN / 24.0;
+pub const IDLE: Duration = Duration::from_secs(5);
+
+pub fn active() -> bool {
+    mode().is_some()
+}
+
+/// Когда и на каком месте музыка шла через пластинку в последний раз: `(время, место, скорость, касание)`.
+static PLACE: Mutex<Option<(Instant, f64, f64, bool)>> = Mutex::new(None);
+
+fn place() -> Option<(f64, f64, bool)> {
+    PLACE.lock().unwrap_or_else(|e| e.into_inner())
+        .filter(|(at, _, _, _)| at.elapsed() < Duration::from_secs(1))
+        .map(|(_, place, speed, touched)| (place, speed, touched))
+}
+
+/// Поток музыки синхронизирует пластинку: возвращает `(включён, поворот_в_секундах)`.
+pub fn sync_deck(place: f64, speed: f64, touched: bool) -> (bool, f64) {
+    *PLACE.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), place, speed, touched));
+    mode().as_mut().map_or((false, 0.0), |mode| (true, std::mem::take(&mut mode.turned)))
+}
+
+/// Поток музыки говорит, где он на пластинке, и забирает поворот кольца.
+pub fn take_turn(place: f64) -> f64 {
+    sync_deck(place, 1.0, false).1
+}
+
+/// Играет ли музыка, которую можно крутить: та, что идёт через Джарвиса.
+pub fn has_music() -> bool {
+    place().is_some()
+}
+
+/// Состояние пластинки для экрана и кольца. `None` — режим выключен.
+pub fn visual() -> Option<Visual> {
+    let fade = {
+        let g = mode();
+        let m = g.as_ref()?;
+        let left = m.idle.saturating_sub(m.last.elapsed()).as_secs_f64();
+        if left < 1.2 {
+            (0.35 + 0.65 * (left / 1.2)).clamp(0.35, 1.0)
+        } else {
+            1.0
+        }
+    };
+    let (pos, speed, touched) = place().unwrap_or((0.0, 1.0, false));
+    Some(Visual {
+        turn: (pos / TURN).rem_euclid(1.0),
+        speed,
+        touched,
+        fade,
+    })
+}
+
+/// Поворот пластинки для экрана и кольца, в оборотах. `None` — режим выключен.
+pub fn rotation() -> Option<f64> {
+    visual().map(|v| v.turn)
+}
+
+fn turned(generation: u64, clicks: i32, now: Instant) {
+    if let Some(mode) = mode().as_mut().filter(|mode| mode.generation == generation) {
+        mode.turned += f64::from(clicks) * mode.step;
+        mode.last = now;
+    }
+}
+
+/// Пока идёт разговор, музыка приглушена и крутить рано: срок считаем с его конца.
+pub fn talking(now: Instant) {
+    if let Some(mode) = mode().as_mut() {
+        mode.last = now;
+    }
+}
+
+fn expired(generation: u64, now: Instant) -> bool {
+    mode().as_ref().is_none_or(|mode| {
+        mode.generation != generation || now.saturating_duration_since(mode.last) >= mode.idle
+    })
+}
+
+pub fn stop() -> bool {
+    mode().take().is_some()
+}
+
+pub fn supported() -> bool {
+    crate::hardware::station_model().id == "max"
+}
+
+/// `KEY_PAGEUP` и `KEY_PAGEDOWN` — щелчок кольца вправо и влево.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn clicks(kind: u16, code: u16, value: i32) -> i32 {
+    match (kind, code, value) {
+        (1, 104, 1 | 2) => 1,
+        (1, 109, 1 | 2) => -1,
+        _ => 0,
+    }
+}
+
+/// Включает режим. `step` — секунд музыки в одном щелчке, `idle` — выключиться, если кольцо не крутят.
+pub fn start(step: f64, idle: Duration) -> Result<(), String> {
+    if !supported() {
+        return Err("винил-режим работает на колонках с поворотным кольцом".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ring = ring::Ring::open()?;
+        let generation = engage(step, idle, Instant::now());
+        std::thread::Builder::new()
+            .name("vinyl-ring".into())
+            .stack_size(128 * 1024)
+            .spawn(move || ring.follow(generation))
+            .map_err(|e| {
+                stop();
+                format!("винил-режим: {e}")
+            })?;
+        if let Some(show) = SHOW.get() {
+            show();
+        }
+        log::info!("Винил-режим включён");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = engage(step, idle, Instant::now());
+    Ok(())
+}
+
+fn engage(step: f64, idle: Duration, now: Instant) -> u64 {
+    let mut mode = mode();
+    let generation = mode.as_ref().map_or(1, |mode| mode.generation + 1);
+    *mode = Some(Mode {
+        generation,
+        step: step.clamp(0.01, 1.0),
+        idle: idle.clamp(Duration::from_secs(3), Duration::from_secs(600)),
+        last: now,
+        turned: 0.0,
+    });
+    generation
+}
+
+#[cfg(target_os = "linux")]
+mod ring {
+    use super::*;
+    use std::{
+        fs::{File, OpenOptions},
+        io::Read,
+        os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    };
+
+    pub struct Ring(File);
+
+    impl Ring {
+        /// Кольцо наше, пока открыт файл: закроется он при любом исходе, и громкость вернётся Алисе.
+        pub fn open() -> Result<Self, String> {
+            let found = (0..16).find(|n| {
+                std::fs::read_to_string(format!("/sys/class/input/event{n}/device/name"))
+                    .is_ok_and(|name| name.trim() == "rotary-volume")
+            });
+            let n = found.ok_or("поворотное кольцо не найдено")?;
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                .open(format!("/dev/input/event{n}"))
+                .map_err(|e| format!("поворотное кольцо: {e}"))?;
+            const EVIOCGRAB: u32 = 0x4004_4590;
+            if unsafe { libc::ioctl(file.as_raw_fd(), EVIOCGRAB as _, 1) } != 0 {
+                return Err(format!("поворотное кольцо занято: {}", std::io::Error::last_os_error()));
+            }
+            Ok(Self(file))
+        }
+
+        pub fn follow(mut self, generation: u64) {
+            const SIZE: usize = 2 * std::mem::size_of::<std::ffi::c_long>() + 8;
+            let mut buf = [0u8; SIZE * 32];
+            while !expired(generation, Instant::now()) {
+                let mut poll = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+                if unsafe { libc::poll(&mut poll, 1, 200) } <= 0 {
+                    continue;
+                }
+                let Ok(n) = self.0.read(&mut buf) else { break };
+                let sum: i32 = buf[..n - n % SIZE]
+                    .chunks_exact(SIZE)
+                    .map(|event| {
+                        let event = &event[SIZE - 8..];
+                        clicks(
+                            u16::from_le_bytes([event[0], event[1]]),
+                            u16::from_le_bytes([event[2], event[3]]),
+                            i32::from_le_bytes([event[4], event[5], event[6], event[7]]),
+                        )
+                    })
+                    .sum();
+                if sum != 0 {
+                    turned(generation, sum, Instant::now());
+                }
+            }
+            let mut mode = mode();
+            if mode.as_ref().is_some_and(|mode| mode.generation == generation) {
+                *mode = None;
+            }
+            drop(mode);
+            log::info!("Винил-режим выключен, кольцо снова меняет громкость");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(from: usize, len: usize) -> Vec<Frame> {
+        (from..from + len).map(|i| {
+            let v = (i as f32 * 220.0 * std::f32::consts::TAU / RATE as f32).sin() * 0.5;
+            (v, -v)
+        }).collect()
+    }
+
+    /// Музыка, по которой видно место: растёт вместе с номером отсчёта.
+    fn ramp(from: usize, len: usize) -> Vec<Frame> {
+        (from..from + len).map(|i| (i as f32 / 1e6, 0.0)).collect()
+    }
+
+    /// Играет `seconds`, подкладывая музыку по кадру mp3. `turn` — поворот на этом блоке.
+    fn run(deck: &mut Deck, at: &mut usize, seconds: f64, make: fn(usize, usize) -> Vec<Frame>,
+        mut turn: impl FnMut(f64) -> f64) -> Vec<Frame> {
+        let (mut all, mut out) = (Vec::new(), Vec::new());
+        while (all.len() as f64) < seconds * RATE {
+            deck.turn(turn(all.len() as f64 / RATE));
+            if deck.play(&mut out) {
+                all.extend_from_slice(&out);
+            } else {
+                deck.push(&make(*at, 1152));
+                *at += 1152;
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn untouched_music_passes_sample_for_sample() {
+        for remembers in [false, true] {
+            let mut deck = Deck::new(remembers);
+            let mut at = 0;
+            let heard = run(&mut deck, &mut at, 3.0, tone, |_| 0.0);
+            assert_eq!(heard, tone(0, heard.len()));
+            assert_eq!(deck.behind(), 0.0);
+        }
+    }
+
+    #[test]
+    fn a_speaker_without_a_ring_keeps_no_past_and_ignores_turns() {
+        let mut deck = Deck::new(false);
+        let mut at = 0;
+        let heard = run(&mut deck, &mut at, 2.0, tone, |_| -0.1);
+        assert_eq!(heard, tone(0, heard.len()));
+        assert!(deck.music.len() <= 2 * 1152, "{}", deck.music.len());
+    }
+
+    #[test]
+    fn past_is_limited() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 40.0, tone, |_| 0.0);
+        assert!(deck.music.len() <= KEEP + 2 * 1152);
+    }
+
+    /// Рука крутит назад десять щелчков в секунду по 75 мс: музыка идёт назад со скоростью 0,75.
+    #[test]
+    fn turning_back_plays_backwards_at_the_speed_of_the_hand() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 2.0, ramp, |_| 0.0);
+        let mut next = 0.0;
+        let before = deck.head;
+        run(&mut deck, &mut at, 1.0, ramp, |t| {
+            if t >= next { next += 0.1; -0.075 } else { 0.0 }
+        });
+        let moved = (deck.head - before) / RATE;
+        assert!((moved + 0.75).abs() < 0.08, "{moved}");
+        assert!((deck.place() - before / RATE - moved).abs() < 1e-6, "метка на экране идёт за рукой");
+        assert!(deck.touched());
+        // Ровная рука — ровная скорость, без толчка на каждом щелчке.
+        let mut speeds = Vec::new();
+        run(&mut deck, &mut at, 0.4, ramp, |t| if t >= next - 1.0 { next += 0.1; -0.075 } else { 0.0 });
+        for _ in 0..40 {
+            speeds.push(deck.speed);
+            let mut out = Vec::new();
+            deck.play(&mut out);
+        }
+        assert!(speeds[0] < -0.5, "{speeds:?}");
+    }
+
+    #[test]
+    fn turning_forward_skips_ahead() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 1.0, ramp, |_| 0.0);
+        let (before, mut next) = (deck.place(), 0.0);
+        run(&mut deck, &mut at, 0.5, ramp, |t| if t >= next { next += 0.025; 0.075 } else { 0.0 });
+        let moved = deck.place() - before;
+        // Подкрутка вперёд прибавляется поверх обычной скорости: уходит дальше, чем за 0.5 с.
+        assert!(moved > 1.2, "{moved}");
+    }
+
+    #[test]
+    fn forward_nudge_speeds_up_without_braking_to_silence() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 1.5, tone, |_| 0.0);
+        // Предварительно даём немного буфера впереди, как это делает lookahead в mp3_stream.
+        for _ in 0..40 {
+            deck.push(&tone(at, 1152));
+            at += 1152;
+        }
+        let mut once = true;
+        let mut max_speed = 1.0f64;
+        let mut min_speed = 1.0f64;
+        let mut out = Vec::new();
+        for _ in 0..80 {
+            if std::mem::take(&mut once) {
+                deck.turn(0.075);
+            }
+            deck.play(&mut out);
+            max_speed = max_speed.max(deck.speed());
+            min_speed = min_speed.min(deck.speed());
+            if deck.behind() < 0.5 {
+                deck.push(&tone(at, 1152));
+                at += 1152;
+            }
+        }
+        assert!(max_speed > 1.35, "подкрутка вперёд должна ускорять: max={max_speed}");
+        assert!(min_speed >= 0.99, "подкрутка вперёд не должна тормозить в тишину: min={min_speed}");
+        assert!((deck.speed() - 1.0).abs() < 0.15, "должна плавно вернуться к 1.0x: end={}", deck.speed());
+    }
+
+    #[test]
+    fn active_vinyl_uses_low_latency_blocks_and_publishes_visual() {
+        let mut deck = Deck::new(true);
+        deck.push(&tone(0, 4 * 1152));
+        deck.set_active(true);
+        let mut out = Vec::new();
+        assert!(deck.play(&mut out));
+        assert_eq!(out.len(), BLOCK);
+        let now = Instant::now();
+        let generation = engage(STEP, IDLE, now);
+        let (on, _) = sync_deck(0.45, -1.5, true);
+        assert!(on);
+        let vis = visual().unwrap();
+        assert!((vis.turn - 0.25).abs() < 1e-9);
+        assert_eq!(vis.speed, -1.5);
+        assert!(vis.touched);
+        assert!((0.35..=1.0).contains(&vis.fade));
+        let _ = generation;
+        stop();
+    }
+
+    #[test]
+    fn released_record_goes_silent_then_spins_up_and_goes_on_from_there() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 3.0, tone, |_| 0.0);
+        let mut once = true;
+        // Держим до истечения HOLD (0,17 с): к 0,16 с рука уже остановила пластинку.
+        let held = run(&mut deck, &mut at, 0.16, tone, |_| if std::mem::take(&mut once) { -0.075 } else { 0.0 });
+        assert!((0.06..0.13).contains(&deck.behind()), "увели назад на один щелчок: {}", deck.behind());
+        let still = &held[held.len() - 1200..];
+        assert!(still.iter().all(|f| f.0.abs() < 0.01), "рука держит — тишина");
+        assert!(deck.touched());
+        while deck.touched() {
+            run(&mut deck, &mut at, 0.005, tone, |_| 0.0);
+        }
+        // Пока пластинка стояла, поток ждал. Дальше снова отсчёт в отсчёт с того же места.
+        let place = at - (deck.behind() * RATE).round() as usize;
+        let heard = run(&mut deck, &mut at, 2.0, tone, |_| 0.0);
+        assert_eq!(heard, tone(place, heard.len()));
+    }
+
+    #[test]
+    fn scratching_does_not_click() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 3.0, tone, |_| 0.0);
+        let mut next = 0.0;
+        // Туда и обратно, как диджей: четыре щелчка назад, четыре вперёд.
+        let heard = run(&mut deck, &mut at, 2.0, tone, |t| {
+            if t < next { return 0.0; }
+            next += 0.03;
+            if (t / 0.12) as u32 % 2 == 0 { -0.075 } else { 0.075 }
+        });
+        let jump = heard.windows(2).map(|w| (w[1].0 - w[0].0).abs()).fold(0.0, f32::max);
+        // 220 Гц при предельной скорости меняется за отсчёт не больше чем на 0,12.
+        assert!(jump < 0.16, "{jump}");
+        assert!(heard.iter().all(|f| f.0.is_finite() && f.0.abs() <= 0.7));
+    }
+
+    #[test]
+    fn the_start_of_the_past_is_a_wall() {
+        let mut deck = Deck::new(true);
+        let mut at = 0;
+        run(&mut deck, &mut at, 0.5, ramp, |_| 0.0);
+        let heard = run(&mut deck, &mut at, 1.0, ramp, |_| -0.075);
+        assert!(deck.head >= 0.0 && heard.iter().all(|f| f.0.is_finite()));
+        run(&mut deck, &mut at, 1.5, ramp, |_| 0.0);
+        assert!(!deck.touched(), "у края пластинка тоже раскручивается");
+    }
+
+    #[test]
+    fn only_ring_clicks_count() {
+        assert_eq!(clicks(1, 104, 1), 1);
+        assert_eq!(clicks(1, 109, 1), -1);
+        assert_eq!(clicks(1, 104, 0), 0);
+        assert_eq!(clicks(0, 104, 1), 0);
+        assert_eq!(clicks(1, 115, 1), 0);
+    }
+
+    #[test]
+    fn mode_ends_by_itself_and_a_new_one_replaces_the_old() {
+        let now = Instant::now();
+        let first = engage(0.075, IDLE, now);
+        assert!(active() && !expired(first, now + Duration::from_secs(4)));
+        turned(first, -2, now + Duration::from_secs(4));
+        assert!((take_turn(0.45) + 0.15).abs() < 1e-9);
+        assert_eq!(take_turn(0.45), 0.0);
+        assert!(has_music() && (rotation().unwrap() - 0.25).abs() < 1e-9);
+        assert!(!expired(first, now + Duration::from_secs(8)));
+        assert!(expired(first, now + Duration::from_secs(9)));
+        talking(now + Duration::from_secs(20));
+        assert!(!expired(first, now + Duration::from_secs(24)), "разговор кончился четыре секунды назад");
+        assert!(expired(first, now + Duration::from_secs(25)));
+        let second = engage(9.0, Duration::ZERO, now);
+        assert!(expired(first, now) && !expired(second, now + Duration::from_secs(2)));
+        turned(first, 1, now);
+        assert_eq!(take_turn(0.0), 0.0, "прежний режим больше не крутит");
+        assert!(stop() && !stop() && !active() && rotation().is_none());
+        assert_eq!(take_turn(0.0), 0.0);
+        talking(now);
+        assert!(!active(), "разговор сам режим не включает");
+    }
+}

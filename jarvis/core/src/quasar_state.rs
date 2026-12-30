@@ -235,6 +235,9 @@ fn watch_port(name: &'static str, port: u16, on_frame: impl Fn(&[u8]) + Send + '
 }
 
 pub fn spawn(music: Arc<Music>) {
+    if crate::hardware::is_android_iosdk() {
+        return;
+    }
     #[cfg(unix)]
     {
         let cfg = std::fs::read_to_string("/system/vendor/quasar/quasar.cfg").unwrap_or_default();

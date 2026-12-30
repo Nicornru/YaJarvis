@@ -35,6 +35,24 @@
     ["orion_pulse", "Пульс · от середины"],
     ["orion_wave", "Волна · с отражением"],
   ];
+  const maxDisplayStyles = [
+    ["max_wave_center", "Волна от центра · Макс"],
+    ["max_bars_bottom", "Столбики снизу · Макс"],
+    ["max_bars_center", "Столбики от центра · Макс"],
+    ["max_flame", "Пламя · Макс"],
+    ["max_bricks", "Кирпичики · Макс"],
+    ["max_pads", "Пэды 6×4 · Макс"],
+    ["max_fluid", "Жидкость · Макс"],
+    ["max_random", "Случайный · все режимы Макс"],
+    ["bars", "Столбики · 12 полос RGB"],
+    ["orion_spectrum", "Спектр · 25 полос RGB"],
+    ["orion_columns", "Столбики с зазорами"],
+    ["orion_mirror", "Зеркало · бас в центре"],
+    ["orion_pulse", "Пульс · от середины"],
+    ["orion_wave", "Волна · сияние"],
+    ["eyes", "Глаза в такт музыке"],
+    ["off", "Часы"],
+  ];
   const clockDisplayStyles = [
     ["off", "Часы"],
     ["elapsed", "От начала трека"],
@@ -61,6 +79,7 @@
   let { clockFields, clockOn, brightness } = $props();
   let available = $derived(($speaker?.speaker || S.speaker).leds);
   let station2 = $derived(($speaker?.speaker || S.speaker).model_id === "station2");
+  let isMax = $derived(($speaker?.speaker || S.speaker).model_id === "max");
   let brightnessLabel = $derived(station2 ? "Яркость панели" : "Яркость кольца");
   const controller = new AbortController();
   const { signal } = controller;
@@ -75,7 +94,7 @@
   let ringBrightness = $state(led.brightness || 45);
   let clockOptions = $derived(S.speaker.model_id === "station3"
     ? [clockDisplayStyles[0], ...orionStyles, ...clockDisplayStyles.slice(1)] : clockDisplayStyles);
-  let musicDisplay = $state([...displayStyles, ...orionStyles].some(([id]) => id === led.music_display) ? led.music_display : "bars");
+  let musicDisplay = $state([...displayStyles, ...orionStyles, ...maxDisplayStyles].some(([id]) => id === led.music_display) ? led.music_display : "bars");
   let clockMusicDisplay = $derived(clockOptions.some(([id]) => id === musicDisplay) ? musicDisplay : "off");
   let alicePreset = $state(led.alice_preset || "ball");
   let eyes = $state(led.eyes !== false);
@@ -196,7 +215,7 @@
 {/snippet}
 
 <div class={styles.lighting}>
-  {#if !station2}
+  {#if !station2 && !isMax}
     <section class="sec">
       <div class="sec-h"><h2>Часы</h2></div>
       <div class="sec-b">
@@ -232,7 +251,7 @@
     <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
   {/if}
   {#if available}
-    {#if withAlice && !station2}
+    {#if withAlice && !station2 && !isMax}
       <section class="sec">
         <div class="sec-h"><h2>Алиса</h2></div>
         <div class="sec-b">
@@ -279,14 +298,23 @@
             <SettingRange id="led-ring-brightness" label={brightnessLabel} min={5} max={100} step={5} value={ringBrightness} format={percent}
               onchange={(value) => change("brightness", { brightness: value }, () => ringBrightness = value)} />
           </div>
-          {#if station2}
+          {#if station2 || isMax}
             {@render autoBrightnessField()}
-          {:else}
+          {/if}
+          {#if !station2}
             <div class="f">
-              <label for="led-moods">{S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"}</label>
-              <SettingSelect id="led-moods" label={S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"} value={moodsOn} disabled={!!saving}
+              <label for="led-moods">{S.speaker.model_id === "station3" || isMax ? "Эмоции на экране" : "Цвет по настроению ответа"}</label>
+              <SettingSelect id="led-moods" label={S.speaker.model_id === "station3" || isMax ? "Эмоции на экране" : "Цвет по настроению ответа"} value={moodsOn} disabled={!!saving}
                 onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
             </div>
+            {#if isMax}
+              <div class="f">
+                <label for="led-max-eyes">Глаза во время разговора</label>
+                <SettingSelect id="led-max-eyes" label="Глаза во время разговора" value={eyes} disabled={!!saving}
+                  onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
+                <small>Анимированные глаза EMO на передней панели во время слушания, размышления и ответа.</small>
+              </div>
+            {/if}
           {/if}
         {/if}
         {#if !supportsMusic}{@render lampField()}{/if}
@@ -351,6 +379,13 @@
               <label for="led-music-display">Дисплей во время музыки</label>
               <SettingSelect id="led-music-display" label="Дисплей во время музыки" options={displayStyles} value={musicDisplay} disabled={!!saving}
                 onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
+            </div>
+          {:else if isMax}
+            <div class="f">
+              <label for="led-max-music-display">Экран во время музыки</label>
+              <SettingSelect id="led-max-music-display" label="Экран во время музыки" options={maxDisplayStyles} value={musicDisplay} disabled={!!saving}
+                onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
+              <small>Цветной визуализатор на экране 25×16 реагирует на весь звук колонки. Громкость, глаза и винил имеют приоритет.</small>
             </div>
           {/if}
           {@render lampField()}

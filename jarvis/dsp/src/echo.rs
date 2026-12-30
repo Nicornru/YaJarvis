@@ -115,6 +115,8 @@ struct FirmwareEcho {
     room: VecDeque<f32>,
     since: usize,
     clean: bool,
+    /// Остаток эха отличают по второй дорожке микрофона, решать здесь нечего.
+    pinned: bool,
 }
 
 impl FirmwareEcho {
@@ -143,6 +145,9 @@ impl FirmwareEcho {
 
     /// Кадр 10 мс: громкость ответа и микрофона.
     fn observe(&mut self, render_rms: f32, mic_rms: f32) -> bool {
+        if self.pinned {
+            return true;
+        }
         Self::keep(&mut self.render, render_rms, Self::TAIL);
         if mic_rms < 0.5 {
             return self.clean; // микрофон закрыт
@@ -169,6 +174,9 @@ impl FirmwareEcho {
     }
 
     fn distrust(&mut self) {
+        if self.pinned {
+            return;
+        }
         self.clean = false;
         self.left.clear();
         self.since = 0;
@@ -242,6 +250,13 @@ impl VoiceProcessor {
     /// Справлялась ли прошивка с эхом сама в прошлом разговоре: не учимся заново с каждого ответа.
     pub fn trust_firmware(&mut self, clean: bool) {
         self.firmware.clean = clean;
+    }
+
+    /// Станция Макс: эхо убирает прошивка, а кто звучит, видно по двум дорожкам. AEC3 здесь только
+    /// стирает начало фразы, сказанной сразу за ответом.
+    pub fn always_trust_firmware(&mut self) {
+        self.firmware.pinned = true;
+        self.firmware.clean = true;
     }
 
     pub fn firmware_clean(&self) -> bool {
@@ -712,6 +727,21 @@ mod tests {
         vp.distrust_firmware();
         assert!(!vp.firmware_clean());
         assert!(!run(&mut vp, &render[leak..], &mic[leak..]).1.contains(&true), "эхо приняли за чистый звук");
+    }
+
+    /// Макс: остаток ответа громче порога, но голос поверх него всё равно не трогаем.
+    #[test]
+    fn a_pinned_firmware_never_hands_the_voice_to_aec3() {
+        let voice = 32_000..48_000;
+        let (render, mic, near) = station(400 * 160, |_| 0.05, voice.clone());
+        let mut plain = VoiceProcessor::new();
+        assert!(run(&mut plain, &render, &mic).1.contains(&false), "без закрепления остаток считается эхом");
+        let mut vp = VoiceProcessor::new();
+        vp.always_trust_firmware();
+        vp.distrust_firmware();
+        let (out, clean) = run(&mut vp, &render, &mic);
+        assert!(clean.iter().all(|&c| c));
+        assert!(rms(&out[voice.clone()]) > rms(&near[voice]) * 0.8);
     }
 
     /// В шумной комнате тихого остатка не бывает: сравниваем с её обычным фоном.

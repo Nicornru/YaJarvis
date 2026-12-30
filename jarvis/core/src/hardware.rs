@@ -18,6 +18,8 @@ pub fn station_model() -> &'static Model {
                 let rest = &rest[rest.find('"')? + 1..];
                 Some(rest[..rest.find('"')?].to_string())
             })
+            .filter(|s| !s.is_empty())
+            .or_else(android_product)
             .unwrap_or_default();
         detect(
             &read("/proc/device-tree/compatible"),
@@ -25,6 +27,70 @@ pub fn station_model() -> &'static Model {
             &product,
             &read("/proc/device-tree/model"),
         )
+    })
+}
+
+fn parse_build_prop(text: &str) -> Option<String> {
+    for key in [
+        "ro.product.model=",
+        "ro.yndx.quasar.platform=",
+        "ro.product.device=",
+        "ro.product.name=",
+    ] {
+        if let Some(val) = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn android_product() -> Option<String> {
+    for path in ["/system/build.prop", "/vendor/build.prop", "/odm/build.prop"] {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(val) = parse_build_prop(&text)
+        {
+            return Some(val);
+        }
+    }
+    if std::path::Path::new("/system/bin/getprop").is_file() {
+        for key in [
+            "ro.product.model",
+            "ro.yndx.quasar.platform",
+            "ro.product.device",
+            "ro.product.name",
+        ] {
+            if let Ok(out) = std::process::Command::new("/system/bin/getprop").arg(key).output()
+                && out.status.success()
+            {
+                let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !val.is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn is_android() -> bool {
+    static ANDROID: OnceLock<bool> = OnceLock::new();
+    *ANDROID.get_or_init(|| {
+        std::path::Path::new("/system/build.prop").is_file()
+            && std::path::Path::new("/system/bin/media").is_file()
+    })
+}
+
+/// Android-колонка на базе `com.yandex.io.sdk` (Станция Макс, Дуо Макс), где нет `/system/vendor/quasar/maind`.
+/// На Станции 1 (`tulip-d1`, Android 6) `maind` и `quasar.cfg` есть — там `is_android_iosdk() == false`.
+pub fn is_android_iosdk() -> bool {
+    static IOSDK: OnceLock<bool> = OnceLock::new();
+    *IOSDK.get_or_init(|| {
+        is_android() && !std::path::Path::new("/system/vendor/quasar/maind").is_file()
     })
 }
 
@@ -92,6 +158,26 @@ pub fn asks_battery(text: &str) -> bool {
         "сколько у тебя осталось заряда" | "сколько осталось заряда аккумулятора" |
         "сколько осталось зарядки" | "сколько аккумулятор" | "сколько заряда осталось у тебя" |
         "сколько процентов осталось на аккумуляторе" | "сколько процентов заряда у тебя")
+}
+
+#[test]
+fn detects_android_max_from_build_prop() {
+    let prop = "ro.build.id=PQ2A\nro.product.model=yandexstation_2\n";
+    let product = parse_build_prop(prop).unwrap();
+    assert_eq!(product, "yandexstation_2");
+    let model = detect("amlogic, g12a", "g12a_s905x2_rev376f", &product, "Amlogic");
+    assert_eq!(model.id, "max");
+    assert_eq!(model.name, "Яндекс Станция Макс");
+}
+
+#[test]
+fn detects_duomax_and_station1_from_build_prop() {
+    let duo_model = parse_build_prop("ro.product.model=yandexstation_duo\n").unwrap();
+    assert_eq!(detect("", "", &duo_model, "").id, "duomax");
+    let duo_plat = parse_build_prop("ro.yndx.quasar.platform=chiron\n").unwrap();
+    assert_eq!(detect("", "", &duo_plat, "").id, "duomax");
+    let st1 = parse_build_prop("ro.product.device=tulip-d1\n").unwrap();
+    assert_eq!(detect("", "", &st1, "").id, "station1");
 }
 
 #[test]

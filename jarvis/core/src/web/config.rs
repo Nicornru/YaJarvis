@@ -255,7 +255,12 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный режим дисплея"))?;
                 if !value.supported_on(model) {
-                    return Err(invalid("Этот режим дисплея доступен только на Станции 3"));
+                    let msg = if value.max_eq() {
+                        "Этот режим дисплея доступен только на Станции Макс"
+                    } else {
+                        "Этот режим дисплея доступен только на Станции 3 и Макс"
+                    };
+                    return Err(invalid(msg));
                 }
                 out[k]["music_display"] = json!(value);
                 updated = true;
@@ -852,6 +857,28 @@ mod tests {
         }
         assert!(patch_settings(&mut s, &json!({"led":{"music_display":"orion_unknown"}})).is_err());
         assert_eq!(json!(s.led.music_display), "off");
+    }
+
+    #[test]
+    fn max_eq_settings_round_trip_only_on_max() {
+        let mut s = Settings::default();
+        for style in [
+            "max_wave_center",
+            "max_bars_bottom",
+            "max_bars_center",
+            "max_flame",
+            "max_bricks",
+            "max_pads",
+            "max_fluid",
+            "max_random",
+        ] {
+            patch_settings_for(&mut s, &json!({"led":{"music_display": style}}), "max").unwrap();
+            assert_eq!(json!(s.led.music_display), style);
+            for other in ["midi", "station3", "mini3pro", "station2"] {
+                let err = patch_settings_for(&mut s, &json!({"led":{"music_display": style}}), other).unwrap_err();
+                assert!(err.to_string().contains("Станции Макс"), "{other}: {err}");
+            }
+        }
     }
 
     #[test]

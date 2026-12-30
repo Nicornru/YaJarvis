@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod media;
 mod adapter;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+pub(crate) mod android;
 pub(crate) mod mix;
 pub(crate) use adapter::{asks_status, status_reply};
 
@@ -59,6 +61,8 @@ pub struct DeviceInfo {
     pub auto_connect: bool,
 }
 
+fn default_true() -> bool { true }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct BtStatus {
     pub supported: bool,
@@ -71,6 +75,8 @@ pub struct BtStatus {
     pub connections_known: bool,
     #[serde(default)]
     pub idle_timeout_s: u64,
+    #[serde(default = "default_true")]
+    pub supports_source: bool,
     pub mode: String,
     pub codec_quality: String,
     pub auto_connect: bool,
@@ -855,6 +861,9 @@ pub fn set_alias(name: &str) -> Result<String, String> {
     };
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            return android::set_alias(&name);
+        }
         if dbus_prop_set("Alias", "string", &name) {
             return Ok(format!("В Bluetooth колонка теперь называется «{name}»."));
         }
@@ -877,6 +886,14 @@ pub fn keep_name(store: crate::settings::Store) {
             let early = started.elapsed() < std::time::Duration::from_secs(600);
             std::thread::sleep(std::time::Duration::from_secs(if early { 30 } else { 300 }));
             let Some(want) = clean_name(&store.with(|s| s.bt_name.clone())) else { continue };
+            if crate::hardware::is_android() {
+                if android::current_alias().is_some_and(|now| now != want)
+                    && android::set_alias(&want).is_ok()
+                {
+                    log::info!("bluetooth: имя колонки снова «{want}»");
+                }
+                continue;
+            }
             if current_alias().is_some_and(|now| now != want) && dbus_prop_set("Alias", "string", &want) {
                 log::info!("bluetooth: имя колонки снова «{want}»");
             }
@@ -1044,6 +1061,13 @@ pub fn ensure_bluealsa_mode(mode: &str, quality: &str, with_mic: bool) -> Result
     let _guard = MODE_LOCK.lock().unwrap();
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            return if mode == "source" {
+                Err("Режим передачи (модем) на Станции Макс не поддерживается: прошивка работает только на приём (A2DP Sink).".into())
+            } else {
+                Ok("sink".into())
+            };
+        }
         let kind = detect_bluealsa_kind();
         let bin = match kind {
             BlueAlsaKind::BlueAlsaD => "/usr/bin/bluealsad",
@@ -1153,7 +1177,11 @@ fn live_managed_devices() -> Vec<DeviceInfo> {
 
 pub fn list_devices(saved: &[BtSavedDevice]) -> Vec<DeviceInfo> {
     #[cfg(unix)]
-    let devices = live_managed_devices();
+    let devices = if crate::hardware::is_android() {
+        android_status().devices
+    } else {
+        live_managed_devices()
+    };
     #[cfg(not(unix))]
     let devices: Vec<DeviceInfo> = Vec::new();
     with_saved_devices(devices, saved)
@@ -1291,6 +1319,9 @@ fn hcitool_scan_classic() -> Vec<DeviceInfo> {
 }
 
 pub fn scan_devices(saved: &[BtSavedDevice]) -> Result<Vec<DeviceInfo>, String> {
+    if crate::hardware::is_android() {
+        return Err("Поиск внешних Bluetooth-устройств на Станции Макс не поддерживается: колонка работает только на приём (A2DP Sink).".into());
+    }
     let _guard = SCAN_LOCK.lock().unwrap();
     struct ScanReset;
     impl Drop for ScanReset {
@@ -1438,6 +1469,10 @@ fn connect_audio(mac: &str, linked: bool, need_music: bool) -> Option<AudioPcms>
 }
 
 pub fn connect_device(mac: &str, need_music: bool) -> Result<String, String> {
+    if crate::hardware::is_android() {
+        let _ = (mac, need_music);
+        return Err("Подключение к внешним Bluetooth-колонкам на Станции Макс не поддерживается: подключайте телефон или ПК к самой колонке.".into());
+    }
     let Some(mac) = normalize_mac(mac) else {
         return Err("Неверный MAC-адрес Bluetooth".into());
     };
@@ -1514,6 +1549,9 @@ pub fn disconnect_device(mac: &str) -> Result<String, String> {
     };
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            return android::disconnect_device(&mac);
+        }
         let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
         let ok = dbus_timeout(&[&path, "org.bluez.Device1.Disconnect"], 6).is_some()
             || Command::new("bluetoothctl").args(["--timeout", "6", "disconnect", &mac]).output().is_ok_and(|o| o.status.success());
@@ -1542,6 +1580,9 @@ pub fn forget_device(mac: &str) -> Result<String, String> {
     };
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            return android::forget_device(&mac);
+        }
         let path = format!("/org/bluez/hci0/dev_{}", mac.replace(':', "_"));
         let _ = dbus_timeout(&[&path, "org.bluez.Device1.Disconnect"], 4);
         let obj_arg = format!("objectpath:{path}");
@@ -1686,6 +1727,9 @@ impl ScoMicBridge {
 /// - захватывает микрофон по SCO только при включённом `bt_route_mic`.
 #[cfg(unix)]
 pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mic>) {
+    if crate::hardware::is_android() {
+        return;
+    }
     std::thread::Builder::new()
         .name("bt-supervisor".into())
         .stack_size(256 * 1024)
@@ -1772,8 +1816,245 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
         .ok();
 }
 
+pub fn parse_android_bluetooth_manager(raw: &str) -> BtStatus {
+    let mut st = BtStatus {
+        supported: true,
+        mode: "sink".into(),
+        connections_known: true,
+        supports_source: false,
+        ..Default::default()
+    };
+    let mut in_bonded = false;
+    let mut section = "";
+    let mut in_hid_inputs = false;
+    let mut a2dp_connected = false;
+    let mut a2dp_mac: Option<String> = None;
+    let mut avrcp_connected = false;
+    let mut avrcp_mac: Option<String> = None;
+    let mut hid_connected: Vec<String> = Vec::new();
+    let mut bta_codecs = std::collections::HashMap::<String, String>::new();
+    let mut bta_peer: Option<String> = None;
+    let mut bta_sink_seps: Vec<(u32, String)> = Vec::new();
+    let mut cur_sep_handle: Option<u32> = None;
+    let mut cur_sep_type: Option<u32> = None;
+    let mut cur_sep_codec: Option<String> = None;
+    let flush_sep = |seps: &mut Vec<(u32, String)>,
+                     handle: &mut Option<u32>,
+                     sep_type: &mut Option<u32>,
+                     codec: &mut Option<String>| {
+        if let (Some(h), Some(1), Some(c)) = (handle.take(), sep_type.take(), codec.take())
+            && h > 0
+            && !c.is_empty()
+        {
+            seps.push((h, c));
+        } else {
+            *handle = None;
+            *sep_type = None;
+            *codec = None;
+        }
+    };
+    for line in raw.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("BTA ID:") {
+            flush_sep(&mut bta_sink_seps, &mut cur_sep_handle, &mut cur_sep_type, &mut cur_sep_codec);
+            bta_sink_seps.clear();
+            bta_peer = rest
+                .split_once("peer:")
+                .and_then(|(_, mac)| normalize_mac(mac.trim()));
+            continue;
+        }
+        if bta_peer.is_some() {
+            if t.starts_with("SEP ID:") {
+                flush_sep(&mut bta_sink_seps, &mut cur_sep_handle, &mut cur_sep_type, &mut cur_sep_codec);
+                continue;
+            } else if let Some(v) = t.strip_prefix("SEP AVDTP handle:") {
+                cur_sep_handle = v.trim().parse::<u32>().ok();
+                continue;
+            } else if let Some(v) = t.strip_prefix("Local SEP type:") {
+                cur_sep_type = v.trim().parse::<u32>().ok();
+                continue;
+            } else if let Some(v) = t.strip_prefix("Codec:") {
+                let codec = v.trim();
+                if !codec.is_empty() {
+                    cur_sep_codec = Some(codec.to_string());
+                }
+                continue;
+            } else if t.starts_with("BTA info tag:") {
+                flush_sep(&mut bta_sink_seps, &mut cur_sep_handle, &mut cur_sep_type, &mut cur_sep_codec);
+                continue;
+            } else if let Some(v) = t.strip_prefix("AVDTP handle:") {
+                flush_sep(&mut bta_sink_seps, &mut cur_sep_handle, &mut cur_sep_type, &mut cur_sep_codec);
+                if let (Some(peer), Ok(handle)) = (&bta_peer, v.trim().parse::<u32>())
+                    && let Some((_, codec)) = bta_sink_seps.iter().find(|(h, _)| *h == handle)
+                {
+                    bta_codecs.insert(peer.clone(), codec.clone());
+                }
+                continue;
+            }
+        }
+        if let Some(v) = t.strip_prefix("enabled:") {
+            st.powered |= v.trim().eq_ignore_ascii_case("true");
+        } else if let Some(v) = t.strip_prefix("state:") {
+            st.powered |= v.trim().eq_ignore_ascii_case("ON");
+        } else if let Some(v) = t.strip_prefix("name:").or_else(|| t.strip_prefix("Name:")) {
+            let name = v.trim();
+            if st.alias.is_empty() && !name.is_empty() {
+                st.alias = name.to_string();
+            }
+        } else if let Some(v) = t.strip_prefix("ScanMode:") {
+            st.discoverable = v.contains("DISCOVERABLE");
+            st.pairable = st.discoverable || v.contains("CONNECTABLE");
+        } else if t.starts_with("Bonded devices:") {
+            in_bonded = true;
+            continue;
+        } else if in_bonded {
+            if let Some((mac_part, rest)) = t.split_once(' ')
+                && let Some(mac) = normalize_mac(mac_part)
+            {
+                let is_le = rest.contains("[") && rest.contains("LE");
+                let name = rest
+                    .split_once(']')
+                    .map(|(_, after)| after.trim())
+                    .unwrap_or(rest.trim());
+                let name = if name.is_empty() { mac.clone() } else { name.to_string() };
+                if !st.devices.iter().any(|d| d.mac == mac) {
+                    st.devices.push(DeviceInfo {
+                        mac,
+                        name,
+                        paired: true,
+                        trusted: true,
+                        icon: if is_le { "input-gaming".into() } else { String::new() },
+                        ..Default::default()
+                    });
+                }
+            } else {
+                in_bonded = false;
+            }
+        }
+        if t.starts_with("Profile:") {
+            section = if t == "Profile: A2dpSinkService" {
+                "a2dp"
+            } else if t == "Profile: AvrcpControllerService" {
+                "avrcp"
+            } else if t == "Profile: HidHostService" {
+                "hid"
+            } else {
+                ""
+            };
+            in_hid_inputs = false;
+            continue;
+        }
+        match section {
+            "a2dp" => {
+                if let Some(v) = t.strip_prefix("mCurrentDevice:") {
+                    a2dp_mac = normalize_mac(v.trim());
+                } else if t.contains("A2dpSinkStateMachine") {
+                    a2dp_connected = t.contains("state=Connected");
+                }
+            }
+            "avrcp" => {
+                if let Some(v) = t.strip_prefix("mCurrentDevice:") {
+                    avrcp_mac = normalize_mac(v.trim());
+                } else if t.contains("AvrcpControllerSM") {
+                    avrcp_connected = t.contains("state=Connected");
+                }
+            }
+            "hid" => {
+                if t == "mInputDevices:" {
+                    in_hid_inputs = true;
+                } else if in_hid_inputs {
+                    if let Some((mac_part, state_part)) = t.rsplit_once(':') {
+                        if let Some(mac) = normalize_mac(mac_part.trim()) {
+                            if state_part.trim() == "2" {
+                                hid_connected.push(mac);
+                            }
+                        }
+                    } else if !t.is_empty() {
+                        in_hid_inputs = false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let audio_mac = if a2dp_connected {
+        a2dp_mac.or_else(|| avrcp_connected.then_some(avrcp_mac).flatten())
+    } else {
+        None
+    };
+    for dev in &mut st.devices {
+        let is_hid = hid_connected.iter().any(|m| m == &dev.mac);
+        let is_audio = audio_mac.as_deref() == Some(dev.mac.as_str());
+        if is_hid {
+            dev.connected = true;
+            if dev.icon.is_empty() {
+                dev.icon = "input-gaming".into();
+            }
+        }
+        if is_audio {
+            dev.connected = true;
+            dev.a2dp_sink = true;
+        }
+    }
+    if a2dp_connected {
+        let label = audio_mac
+            .as_deref()
+            .and_then(|mac| st.devices.iter().find(|d| d.mac == mac).map(|d| d.name.clone()))
+            .or(audio_mac)
+            .unwrap_or_else(|| "A2DP".into());
+        st.active_mac = st
+            .devices
+            .iter()
+            .find(|d| d.a2dp_sink && d.connected)
+            .map(|d| d.mac.clone())
+            .unwrap_or_default();
+        st.active_profile = "A2DP".into();
+        if let Some(codec) = bta_codecs.get(&st.active_mac) {
+            st.active_codec = codec.clone();
+        }
+        st.connected.push(label);
+    }
+    st
+}
+
+#[cfg(unix)]
+fn android_status() -> BtStatus {
+    let bin = ["/system/bin/dumpsys", "/bin/dumpsys"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .unwrap_or("dumpsys");
+    match Command::new(bin).arg("bluetooth_manager").output() {
+        Ok(out) if out.status.success() => {
+            parse_android_bluetooth_manager(&String::from_utf8_lossy(&out.stdout))
+        }
+        _ => BtStatus {
+            supported: true,
+            mode: "sink".into(),
+            supports_source: false,
+            ..Default::default()
+        },
+    }
+}
+
 pub fn status_for(s: &Settings) -> BtStatus {
+    if crate::hardware::is_android() {
+        let mut st = status();
+        st.mode = "sink".into();
+        st.supports_source = false;
+        st.codec_quality = if s.bt_codec_quality.is_empty() { "auto".into() } else { s.bt_codec_quality.clone() };
+        st.auto_connect = s.bt_auto_connect;
+        st.saved = s.bt_devices.clone();
+        st.routes = BtRoutes {
+            mic: s.bt_route_mic,
+            voice: s.bt_route_voice,
+            music: s.bt_route_music,
+            sounds: s.bt_route_sounds,
+        };
+        st.devices = with_saved_devices(st.devices, &s.bt_devices);
+        return st;
+    }
     let mut st = status();
+    st.supports_source = true;
     st.mode = if s.bt_mode == "source" { "source".into() } else { "sink".into() };
     if s.standalone_no_alice && st.mode == "sink" {
         st.idle_timeout_s = adapter::IDLE.as_secs();
@@ -1814,6 +2095,9 @@ pub fn status_for(s: &Settings) -> BtStatus {
 pub fn status() -> BtStatus {
     #[cfg(unix)]
     {
+        if crate::hardware::is_android() {
+            return android_status();
+        }
         if let Some(raw) = dbus(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"]) {
             let state = adapter::snapshot(&raw);
             if state.supported {
@@ -1832,6 +2116,56 @@ pub use adapter::{disable, enable_pairing};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_live_android9_max_dumpsys_bluetooth_manager() {
+        let sample = "Bluetooth Status\n\
+  enabled: true\n\
+  state: ON\n\
+  address: AC:BA:C0:4A:49:9F\n\
+  name: Яндекс Станция Макс\n\
+AdapterProperties\n\
+  ScanMode: SCAN_MODE_CONNECTABLE\n\
+  Bonded devices:\n\
+    60:74:B1:06:F2:75 [  LE  ] Yandex Remote 2\n\
+    AA:BB:CC:DD:EE:FF [BR/EDR] Pixel 9\n\
+mSnoopLogSettingAtEnable = false\n\
+Profile: A2dpSinkService\n\
+  mCurrentDevice: null\n\
+  StateMachine: name=A2dpSinkStateMachine state=Disconnected\n\
+Profile: HidHostService\n\
+  mTargetDevice: null\n\
+  mInputDevices:\n\
+    60:74:B1:06:F2:75 : 2\n";
+        let st = parse_android_bluetooth_manager(sample);
+        assert!(st.supported && st.powered && st.pairable && !st.discoverable);
+        assert!(!st.supports_source);
+        assert_eq!(st.alias, "Яндекс Станция Макс");
+        assert_eq!(st.mode, "sink");
+        assert_eq!(st.devices.len(), 2);
+        assert_eq!(st.devices[0].mac, "60:74:B1:06:F2:75");
+        assert_eq!(st.devices[0].name, "Yandex Remote 2");
+        assert!(st.devices[0].paired && st.devices[0].connected);
+        assert_eq!(st.devices[0].icon, "input-gaming");
+        assert!(!st.devices[1].connected);
+        assert!(st.connected.is_empty());
+
+        let connected = format!(
+            "{}\n  BTA ID: 0 peer: aa:bb:cc:dd:ee:ff\n    SEP ID: 0\n      SEP AVDTP handle: 0\n      Local SEP type: 0\n      Codec: SBC\n    SEP ID: 5\n      SEP AVDTP handle: 1\n      Local SEP type: 1\n      Codec: SBC\n    SEP ID: 6\n      SEP AVDTP handle: 2\n      Local SEP type: 1\n      Codec: AAC\n    BTA info tag: 3\n    AVDTP handle: 2\n",
+            sample
+                .replace("mCurrentDevice: null", "mCurrentDevice: AA:BB:CC:DD:EE:FF")
+                .replace("state=Disconnected", "state=Connected")
+        );
+        let st_conn = parse_android_bluetooth_manager(&connected);
+        assert_eq!(st_conn.connected, vec!["Pixel 9"]);
+        assert_eq!(st_conn.active_mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(st_conn.active_profile, "A2DP");
+        assert_eq!(st_conn.active_codec, "AAC");
+        assert!(st_conn.devices[1].connected && st_conn.devices[1].a2dp_sink);
+
+        let st_sbc = parse_android_bluetooth_manager(&connected.replace("AVDTP handle: 2", "AVDTP handle: 1"));
+        assert_eq!(st_sbc.active_codec, "SBC");
+    }
 
     #[test]
     fn agent_older_than_bluetoothd_is_stale() {

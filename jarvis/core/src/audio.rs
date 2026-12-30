@@ -151,6 +151,10 @@ impl Mic {
         }
         #[cfg(target_os = "linux")]
         {
+            if crate::hardware::is_android_iosdk() {
+                let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+                return android_why(&mounts, self.path.exists());
+            }
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
             let no_alice = !no_mic
                 && (std::path::Path::new("/data/opt/jarvisd/no-alice").exists()
@@ -247,7 +251,7 @@ impl Mic {
 
     #[cfg(unix)]
     fn serve(&self) -> std::io::Result<()> {
-        use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+        use std::os::unix::{fs::{MetadataExt, PermissionsExt}, net::UnixDatagram};
         if let Some(d) = self.path.parent() {
             let _ = std::fs::create_dir_all(d);
         }
@@ -256,9 +260,22 @@ impl Mic {
         self.opens.fetch_add(1, Ordering::Relaxed);
         // maind пишет от root, но на других прошивках может быть другой пользователь
         let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o666));
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+        let bound_ino = std::fs::metadata(&self.path).ok().map(|m| m.ino());
         let mut buf = [0u8; 4096];
         loop {
-            let n = sock.recv(&mut buf)?;
+            let n = match sock.recv(&mut buf) {
+                Ok(n) => n,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    if std::fs::metadata(&self.path).ok().map(|m| m.ino()) != bound_ino {
+                        log::warn!("микрофон: сокет {} исчез или был заменён — пересоздаю", self.path.display());
+                        return Ok(());
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
             if n < 2 {
                 continue;
             }
@@ -518,6 +535,10 @@ const LIVE_LAG_MAX: f64 = 0.45;
 /// Отставание опустилось до этого — считаем, что догнали.
 const LIVE_LAG_OK: f64 = 0.2;
 
+/// Станция Макс: от записи в `aaudio-sink` до микрофона 231–271 мс (замер 29.12.2026, пачки шума).
+const ANDROID_DELAY: Duration = Duration::from_millis(250);
+const ANDROID_SILENT_LEAD: Duration = Duration::from_millis(180);
+
 /// Плеер: один ответ = один процесс вывода. Стоп — SIGINT: aplay сам корректно отцепляется от dmix.
 pub struct Player {
     cur: Mutex<Option<Playing>>,
@@ -527,6 +548,8 @@ pub struct Player {
     closing: Arc<(Mutex<usize>, Condvar)>,
     generation: AtomicU64,
     mini1_pcm: Option<PathBuf>,
+    /// Станция Макс: `mini1-pcm` выводит через Android, который смешивает звук и держит его в очереди.
+    android: bool,
     /// 0..100, читается на каждом куске.
     pub volume: Box<dyn Fn() -> i64 + Send + Sync>,
     /// Поправка к громкости голоса от громкости самой колонки (1 — без поправки).
@@ -543,6 +566,7 @@ impl Player {
             closing: Arc::new((Mutex::new(0), Condvar::new())),
             generation: AtomicU64::new(0),
             mini1_pcm,
+            android: crate::hardware::is_android(),
             volume,
             trim,
         })
@@ -560,8 +584,14 @@ impl Player {
     pub fn delay(&self) -> Duration {
         match self.cur.lock().unwrap().as_ref().map(|p| &p.sink) {
             Some(Sink::Mixer(_)) => crate::bluetooth::mix::DELAY,
+            _ if self.android => ANDROID_DELAY,
             _ => Duration::ZERO,
         }
+    }
+
+    /// Сколько после запуска вывода в микрофоне ещё точно нет нашего звука.
+    pub fn silent_lead(&self) -> Duration {
+        if self.android { ANDROID_SILENT_LEAD } else { Duration::ZERO }
     }
 
     /// Bluetooth-колонку подключили или отключили уже после того, как плеер открылся.
@@ -906,7 +936,7 @@ impl Player {
     /// Включается музыка, а модель ещё договаривает «Сейчас поставлю». Динамик Станции смешивает звук сам,
     /// и голос звучит поверх. Место освобождаем только там, где выход достаётся одному.
     pub fn make_way_for_music(&self) {
-        let alone = self.mini1_pcm.is_some() || crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice).is_some();
+        let alone = (self.mini1_pcm.is_some() && !self.android) || crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice).is_some();
         if alone {
             self.finish(Duration::from_millis(800));
             self.stop(true);
@@ -1234,6 +1264,17 @@ pub fn send_wav(sock: &std::path::Path, wav: &std::path::Path) -> std::io::Resul
     Ok(())
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn android_why(mounts: &str, socket_exists: bool) -> String {
+    if !mounts.contains(" /vendor/lib/soundfx ") {
+        return "перехват микрофона ещё не подключён (запустите max-mic.sh)".into();
+    }
+    if !socket_exists {
+        return "перехват подключён, но сокет микрофона не открыт".into();
+    }
+    "перехват подключён, но звук с микрофона не поступает, проверьте max-mic.sh status".into()
+}
+
 /// Причина отсутствия сигнала с микрофона на Linux-колонке по результатам диагностики.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn why_from_state(
@@ -1344,6 +1385,23 @@ mod tests {
         out.clear();
         raw.take_since(&mut cursor, &mut out);
         assert_eq!(out, [8, 9, 10, 11, 12, 13, 14, 15]);
+    }
+
+    /// Обработка отстаёт: дорожки отдаём за то мгновение, до которого она дошла, ничего не теряя и не повторяя.
+    #[test]
+    fn lanes_wait_for_the_sound_they_are_compared_with() {
+        let raw = super::RawMicBuf::new(12);
+        let (mut cursor, mut out) = (0, Vec::new());
+        raw.push(&[1, 2, 3, 4, 5, 6]);
+        raw.take_older(&mut cursor, &mut out, 6);
+        assert!(out.is_empty(), "этот звук ещё не обработан");
+        raw.push(&[7, 8, 9]);
+        raw.take_older(&mut cursor, &mut out, 6);
+        assert_eq!(out, [1, 2, 3]);
+        raw.take_older(&mut cursor, &mut out, 9);
+        assert_eq!(out, [1, 2, 3], "назад не идём");
+        raw.take_older(&mut cursor, &mut out, 0);
+        assert_eq!(out, [1, 2, 3, 4, 5, 6, 7, 8, 9], "догнали");
     }
 
     #[cfg(unix)]
@@ -1543,6 +1601,17 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Макс: Android сам смешивает голос с музыкой, а звук отдаёт динамику с опозданием.
+    #[test]
+    fn android_output_is_late_and_shared() {
+        let dir = std::env::temp_dir();
+        let mut player = std::sync::Arc::into_inner(super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0))).unwrap();
+        assert_eq!((player.delay(), player.silent_lead()), (std::time::Duration::ZERO, std::time::Duration::ZERO));
+        player.android = true;
+        assert_eq!(player.delay(), std::time::Duration::from_millis(250));
+        assert!(player.silent_lead() < std::time::Duration::from_millis(231), "дольше самой короткой измеренной задержки ждать нельзя");
+    }
+
     /// Модель говорит «Сейчас поставлю музыку», а музыка включается уже через 0,1 с.
     #[cfg(unix)]
     #[test]
@@ -1556,6 +1625,10 @@ mod tests {
         let mut player = std::sync::Arc::into_inner(super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0))).unwrap();
         player.start(24000).unwrap();
         player.write(&[1000; 480]).unwrap();
+        player.android = true; // Макс: звук смешивает Android
+        player.make_way_for_music();
+        assert!(player.playing());
+        player.android = false;
         let own = player.mini1_pcm.take(); // как на Станции с общим динамиком
         player.make_way_for_music();
         assert!(player.playing());
@@ -1613,6 +1686,18 @@ mod tests {
         assert_eq!(
             why_from_state(false, true, &[], "midi", false),
             "автономный микрофон jarvis-vqe не передаёт звук, проверьте вкладку «Логи»"
+        );
+        assert_eq!(
+            super::android_why("tmpfs /data tmpfs rw 0 0\n", false),
+            "перехват микрофона ещё не подключён (запустите max-mic.sh)"
+        );
+        assert_eq!(
+            super::android_why("tmpfs /vendor/lib/soundfx tmpfs rw 0 0\n", false),
+            "перехват подключён, но сокет микрофона не открыт"
+        );
+        assert_eq!(
+            super::android_why("tmpfs /vendor/lib/soundfx tmpfs rw 0 0\n", true),
+            "перехват подключён, но звук с микрофона не поступает, проверьте max-mic.sh status"
         );
     }
 
@@ -1703,18 +1788,24 @@ impl RawMicBuf {
     /// Отдать все отсчёты, пришедшие после позиции `cursor` (абсолютный счётчик с запуска).
     /// Если курсор отстал больше кольца, старые отсчёты пропускаются.
     pub fn take_since(&self, cursor: &mut u64, out: &mut Vec<i16>) {
+        self.take_older(cursor, out, 0);
+    }
+
+    /// То же, но самые новые `newest` отсчётов остаются на потом: звук, с которым их сверяют, до обработки
+    /// ещё не дошёл.
+    pub fn take_older(&self, cursor: &mut u64, out: &mut Vec<i16>, newest: usize) {
         let g = self.samples.lock().unwrap();
         let total = self.count.load(Ordering::Acquire);
-        if total <= *cursor {
+        let end = total.saturating_sub(newest as u64);
+        if end <= *cursor {
             return;
         }
-        let avail = g.len() as u64;
-        let ring_start = total.saturating_sub(avail);
-        let skip = cursor.saturating_sub(ring_start) as usize;
-        if skip < g.len() {
-            out.extend(g.iter().skip(skip));
+        let ring_start = total.saturating_sub(g.len() as u64);
+        let from = (*cursor).max(ring_start);
+        if from < end {
+            out.extend(g.range((from - ring_start) as usize..(end - ring_start) as usize));
         }
-        *cursor = total;
+        *cursor = end;
     }
 
     pub fn recent(&self, n: usize) -> Vec<i16> {
@@ -1724,15 +1815,16 @@ impl RawMicBuf {
     }
 }
 
-pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
-    let ring = RawMicBuf::new(16000 * 3);
+/// Приёмник сырых дорожек: помнит последние 3 с. `lanes` — сколько дорожек идёт в одной пачке.
+pub fn spawn_raw_mic(path: PathBuf, lanes: usize) -> Arc<RawMicBuf> {
+    let ring = RawMicBuf::new(16000 * 3 * lanes);
     #[cfg(unix)]
     {
         let r = ring.clone();
         thread::Builder::new()
             .name("raw-mic".into())
             .spawn(move || {
-                use std::os::unix::{fs::PermissionsExt, net::UnixDatagram};
+                use std::os::unix::{fs::{MetadataExt, PermissionsExt}, net::UnixDatagram};
                 loop {
                     if let Some(d) = path.parent() {
                         let _ = std::fs::create_dir_all(d);
@@ -1743,6 +1835,8 @@ pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
                         continue;
                     };
                     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+                    let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                    let bound_ino = std::fs::metadata(&path).ok().map(|m| m.ino());
                     let mut buf = [0u8; 4096];
                     loop {
                         match sock.recv(&mut buf) {
@@ -1754,6 +1848,13 @@ pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
                                 r.push(&pcm);
                             }
                             Ok(_) => {}
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                                if std::fs::metadata(&path).ok().map(|m| m.ino()) != bound_ino {
+                                    break;
+                                }
+                                continue;
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         }
                     }

@@ -237,10 +237,16 @@ fn collect_device_tree(root: &Path) -> String {
             }
         }
     }
-    if let Some(cfg) = read_capped(&join(root, "/system/vendor/quasar/quasar.cfg"), MAX_QUASAR_CFG_BYTES)
-        && let Some(device_type) = parse_device_type(&cfg)
-    {
-        parts.push(format!("deviceType={device_type}"));
+    for cfg_path in [
+        "/system/vendor/quasar/quasar.cfg",
+        "/data/data/com.yandex.io.sdk/files/system/quasar.cfg",
+    ] {
+        if let Some(cfg) = read_capped(&join(root, cfg_path), MAX_QUASAR_CFG_BYTES)
+            && let Some(device_type) = parse_device_type(&cfg)
+        {
+            parts.push(format!("deviceType={device_type}"));
+            break;
+        }
     }
     parts.join("; ")
 }

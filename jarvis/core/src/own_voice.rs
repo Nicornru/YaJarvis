@@ -17,6 +17,8 @@ const WORDS_WAIT: Duration = Duration::from_secs(5);
 /// Слова могли прийти чуть раньше обрыва: сервер прерывает ответ, уже начав расшифровку.
 const WORDS_BEFORE: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(20);
+/// Говорили дольше: это новый вопрос, а не «стоп». Модель ещё думает, и закрывать разговор рано.
+const QUESTION: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +34,8 @@ struct Cut {
     at: Instant,
     /// Последний миг, когда детектор речи ещё слышал человека.
     heard: Instant,
+    /// Оборвал точно человек: это видно по двум дорожкам микрофона.
+    person: bool,
 }
 
 #[derive(Default)]
@@ -39,6 +43,7 @@ struct State {
     saved: Saved,
     cut: Option<Cut>,
     excused: Option<Instant>,
+    person: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +51,8 @@ pub enum Verdict {
     Person,
     Itself,
     Paused,
+    /// Человек оборвал ответ и больше ничего не сказал: это было «стоп».
+    Stopped,
 }
 
 pub struct Guard {
@@ -105,13 +112,19 @@ impl Guard {
         self.waiting.store(false, Ordering::Release);
     }
 
+    /// Поверх ответа заговорил человек, это проверено: ближайший обрыв не ложный.
+    pub fn person(&self, now: Instant) {
+        self.st.lock().unwrap().person = Some(now + Duration::from_millis(1500));
+    }
+
     /// Ответ оборвался, потому что кто-то вроде бы заговорил.
     pub fn cut(&self, now: Instant) {
         let mut st = self.st.lock().unwrap();
         if st.excused.is_some_and(|until| now < until) {
             return;
         }
-        st.cut = Some(Cut { at: now, heard: now });
+        let person = st.person.take().is_some_and(|until| now < until);
+        st.cut = Some(Cut { at: now, heard: now, person });
         self.waiting.store(true, Ordering::Release);
     }
 
@@ -133,13 +146,21 @@ impl Guard {
             self.waiting.store(false, Ordering::Release);
             return None;
         }
-        (now.saturating_duration_since(cut.heard) >= WORDS_WAIT).then(|| self.decide(&mut st, unix, false))
+        if now.saturating_duration_since(cut.heard) < WORDS_WAIT {
+            return None;
+        }
+        if cut.person {
+            let asked = cut.heard.saturating_duration_since(cut.at) >= QUESTION;
+            self.decide(&mut st, unix, true);
+            return Some(if asked { Verdict::Person } else { Verdict::Stopped });
+        }
+        Some(self.decide(&mut st, unix, false))
     }
 
     /// Разговор закончился. Тишиной — значит, после обрыва так никто и не заговорил.
     pub fn ended(&self, reason: &str, unix: i64) {
         let mut st = self.st.lock().unwrap();
-        if reason == "idle" && st.cut.is_some() {
+        if reason == "idle" && st.cut.as_ref().is_some_and(|cut| !cut.person) {
             self.decide(&mut st, unix, false);
         }
         st.cut = None;
@@ -274,6 +295,29 @@ mod tests {
         }
         assert_eq!(cut(&g, NOW, None, 60_000), None, "двадцать секунд речи без слов: вывода нет");
         assert!(!g.waiting());
+    }
+
+    #[test]
+    fn a_bare_stop_ends_the_talk_and_is_never_a_false_stop() {
+        let g = guard("person");
+        for i in 0..5 {
+            g.person(Instant::now());
+            assert_eq!(cut(&g, NOW + i, None, 600), Some((5580, Verdict::Stopped)), "сказали «стоп» и замолчали");
+        }
+        g.person(Instant::now());
+        assert_eq!(cut(&g, NOW, Some(1200), 900), Some((1200, Verdict::Person)), "после «стоп» идёт новый вопрос");
+        for _ in 0..3 { g.person(Instant::now()); g.cut(Instant::now()); g.ended("idle", NOW); }
+        assert_eq!(g.paused(NOW), None);
+        assert_eq!(cut(&g, NOW, None, 0).unwrap().1, Verdict::Itself, "без подтверждения считаем как раньше");
+    }
+
+    /// 29.12.2026: Макса перебили вопросом «почему небо голубое», Gemini думал шесть секунд, а разговор уже закрылся.
+    #[test]
+    fn a_question_over_the_answer_waits_for_the_model() {
+        let g = guard("question");
+        g.person(Instant::now());
+        assert_eq!(cut(&g, NOW, None, 2200), Some((7180, Verdict::Person)));
+        assert_eq!(g.report(NOW), "порог 0, ложных обрывов 0, пауз 0, пауза: нет");
     }
 
     #[test]
