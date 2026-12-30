@@ -17,10 +17,10 @@ jobs:
         include:
           - runner: macos-15-intel
             asset: darwin-amd64
-            bin: jarvis-setup
-          - runner: macos-15
+            target: x86_64-apple-darwin
+          - runner: macos-15-intel
             asset: darwin-arm64
-            bin: jarvis-setup
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -33,12 +33,16 @@ jobs:
       - run: rustup update stable
       - shell: bash
         run: |
+          rustup target add "${{ matrix.target }}"
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          export MACOSX_DEPLOYMENT_TARGET="11.0"
           export JARVIS_VERSION="0.11.9-max.27" JARVIS_REPO="$GITHUB_REPOSITORY"
           cd jarvis
-          cargo build --locked --release -p jarvis-setup
+          cargo build --locked --release --target "${{ matrix.target }}" -p jarvis-setup
           mkdir -p ../build/setup
-          cp "target/release/${{ matrix.bin }}" "../build/setup/JarvisSetup-${{ matrix.asset }}"
+          cp "target/${{ matrix.target }}/release/jarvis-setup" "../build/setup/JarvisSetup-${{ matrix.asset }}"
           chmod 755 "../build/setup/JarvisSetup-${{ matrix.asset }}"
+          file "../build/setup/JarvisSetup-${{ matrix.asset }}"
           codesign --force --sign - "../build/setup/JarvisSetup-${{ matrix.asset }}"
           codesign --verify --strict --verbose=2 "../build/setup/JarvisSetup-${{ matrix.asset }}"
       - uses: actions/upload-artifact@v4
