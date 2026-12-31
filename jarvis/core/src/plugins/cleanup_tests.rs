@@ -112,7 +112,7 @@ async fn startup_keeps_the_only_copy_of_a_package_it_cannot_bring_back() {
     put(&dir, "plugins-data/torn.json", "{}");
     let host = Host::new(dir.clone(), Hooks::default());
     host.load().await;
-    assert_eq!(files(&dir), ["plugins-data/torn.json", "plugins.json", "plugins/torn.old/main.lua", "plugins/torn.tmp/data/keep.txt"]);
+    assert_eq!(files(&dir), ["plugins-data/torn.json", "plugins.json", "plugins/torn/data/keep.txt", "plugins/torn/main.lua"]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
