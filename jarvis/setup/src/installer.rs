@@ -70,7 +70,7 @@ const ANDROID_REQUIRED: &[&str] = &[
     "vqe-bridge",
     "max-rev5.sh",
 ];
-const ANDROID_OPTIONAL: &[&str] = &["spotcmd", "android-pcm"];
+const ANDROID_OPTIONAL: &[&str] = &["spotcmd", "android-pcm", "alice_mute.so", "vqe_tap.so", "jarvisd.sh"];
 const PANEL_PORTS: &[u16] = &[8080, 8088, 8081, 8090];
 const STOP_OLD_JARVIS_SH: &str = r#"if [ -x "$d/jarvisd.sh" ]; then
     pids=""
@@ -2322,6 +2322,9 @@ fn android_files_for_mode(mode: &str, has_aaudio: bool, has_maind: bool) -> Vec<
             "dns-stub",
             "spotcmd",
             "android-pcm",
+            "alice_mute.so",
+            "vqe_tap.so",
+            "jarvisd.sh",
         ],
         "max-rev5" => {
             let mut list = vec![
@@ -2442,6 +2445,31 @@ fi"#
     } else {
         ""
     };
+    let quiet_block = if mode == "station1-root" {
+        r#"if [ -f "$s/alice_mute.so" ]; then
+    cp -f "$s/alice_mute.so" "$data/alice_mute.so.new"
+    chmod 644 "$data/alice_mute.so.new"
+    mv -f "$data/alice_mute.so.new" "$data/alice_mute.so"
+fi
+if [ -f "$s/vqe_tap.so" ]; then
+    cp -f "$s/vqe_tap.so" "$data/vqe_tap.so.new"
+    chmod 644 "$data/vqe_tap.so.new"
+    mv -f "$data/vqe_tap.so.new" "$data/vqe_tap.so"
+fi
+if [ -f "$s/jarvisd.sh" ]; then
+    cp -f "$s/jarvisd.sh" "$data/jarvisd.sh"
+    chmod 755 "$data/jarvisd.sh"
+    if [ ! -e "$data/jarvisd" ]; then ln -s "$d/jarvisd" "$data/jarvisd"; fi
+    if [ -f /data/dropbear/start.sh ] && ! grep -q "jarvisd.sh boot" /data/dropbear/start.sh; then
+        echo "/system/bin/sh $data/jarvisd.sh boot > /dev/null 2>&1 &" >> /data/dropbear/start.sh
+    fi
+fi
+if [ -x "$data/jarvisd.sh" ]; then
+    /system/bin/sh "$data/jarvisd.sh" stop >/dev/null 2>&1 || true
+fi"#
+    } else {
+        ""
+    };
     let mic_block = if mode == "max-root" && mic_on {
         "sh \"$d/max-mic.sh\" on"
     } else {
@@ -2471,6 +2499,7 @@ done
 {audio_block}
 {max_block}
 {station1_block}
+{quiet_block}
 {backup_block}
 {seed_block}
 rm -f "$s/seed.json"
@@ -2489,7 +2518,12 @@ setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
 sleep 1
 {mic_block}
 stop_jarvis_process jarvisd
-setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &
+if [ -x "$data/jarvisd.sh" ]; then
+    # Станция 1: loop → jarvis-supervisor → jarvisd (с -mic /dev/jarvisd/mic.sock).
+    /system/bin/sh "$data/jarvisd.sh" start
+else
+    setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &
+fi
 sync"#
     )
 }
@@ -3864,6 +3898,12 @@ mod mic_and_script_tests {
         assert!(rev5.contains("/data/local/tmp/yj-rev5"));
         assert!(rev5.contains("max-rev5.sh\" --check"));
         assert!(!rev5.contains("max-mic.sh"));
+
+        let station1 = android_install_script("/data/local/tmp/s", "station1-root", false, true, false, false);
+        assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" stop"));
+        assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" start"));
+        assert!(!station1.contains("pidof"));
+        assert!(!with_mic.contains("jarvisd.sh\" stop"));
     }
 
     #[test]
@@ -3931,6 +3971,28 @@ mod mic_and_script_tests {
         let scratch = Scratch::new().unwrap();
         let sums = unpack_android(buf, &scratch.0).unwrap();
         assert_eq!(sums.len(), ANDROID_REQUIRED.len() + 1);
+    }
+
+    #[test]
+    fn android_station1_payload_unpacks_optional_files() {
+        use std::io::Write;
+        let mut buf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ANDROID_REQUIRED.iter().copied().chain(ANDROID_OPTIONAL.iter().copied()) {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(name.as_bytes()).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let scratch = Scratch::new().unwrap();
+        let sums = unpack_android(buf, &scratch.0).unwrap();
+        for name in ["alice_mute.so", "vqe_tap.so", "jarvisd.sh"] {
+            assert!(sums.contains_key(name), "{name}");
+            assert!(scratch.0.join(name).is_file(), "{name}");
+        }
+        assert_eq!(sums.len(), ANDROID_REQUIRED.len() + ANDROID_OPTIONAL.len());
     }
 
     #[test]

@@ -1192,7 +1192,7 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
 }
 
 pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool), String> {
-    if crate::hardware::is_android() {
+    if crate::hardware::is_android() && !crate::vqe_ctl::android_station1() {
         return Err("Режим «Без Алисы» на Android-прошивке Станции Макс не поддерживается.".into());
     }
     if enabled && let Err(msg) = crate::vqe_ctl::verify_no_alice_ready(&app.data_dir) {
@@ -1235,6 +1235,10 @@ pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool
         Ok(())
     }) {
         return Err(e.to_string());
+    }
+    if crate::vqe_ctl::android_station1() {
+        // На Станции 1 режим применяется только при загрузке: хук alice_mute ставится в maind до старта голосового процесса.
+        return Ok((false, enabled != crate::vqe_ctl::android_quiet_active()));
     }
     #[cfg(unix)]
     {
