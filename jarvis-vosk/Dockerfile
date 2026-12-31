@@ -6,7 +6,7 @@ FROM python:3.11-slim-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends curl unzip libatomic1 \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir vosk==0.3.45 websockets==12.0 \
- && curl -fsSL -o /tmp/m.zip https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip \
+ && curl -fsSL --retry 3 -o /tmp/m.zip https://huggingface.co/rhasspy/vosk-models/resolve/main/ru/vosk-model-small-ru-0.22.zip \
  && unzip -q /tmp/m.zip -d /tmp && mv /tmp/vosk-model-small-ru-0.22 /model && rm /tmp/m.zip
 COPY server.py /server.py
 EXPOSE 2700
