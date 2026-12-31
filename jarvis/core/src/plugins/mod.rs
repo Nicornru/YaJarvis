@@ -485,6 +485,9 @@ pub struct Manifest {
     pub category: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<String>,
+    /// Плагины, без которых этот работает не полностью: только подсказка и предупреждение в логе.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
     /// Что добавляет плагин (`types.rs`): по этому полю фильтрует каталог.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<String>,
@@ -1706,6 +1709,21 @@ impl Host {
             let settings = g.settings_of(id);
             (m, dir, settings)
         };
+        {
+            let g = self.inner.lock().unwrap();
+            let missing: Vec<String> = m.depends.iter().filter_map(|dep| {
+                if !g.plugins.contains_key(dep) {
+                    Some(format!("{dep} (не установлен)"))
+                } else if g.state.get(dep).is_none_or(|s| !s.enabled) {
+                    Some(format!("{dep} (выключен)"))
+                } else {
+                    None
+                }
+            }).collect();
+            if !missing.is_empty() {
+                log::warn!("плагины: {id}: требует {}", missing.join(", "));
+            }
+        }
         let mut initial = None;
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
