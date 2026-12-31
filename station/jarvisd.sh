@@ -329,7 +329,7 @@ for arg in "\$@"; do
     case "\$arg" in
     --platformd | --cucumber)
         if [ -f $D/vqe_tap.so ]; then
-            export LD_PRELOAD=$D/vqe_tap.so
+            export LD_PRELOAD=$D/vqe_tap.so:$D/ring_guard.so
             export JARVIS_MIC_SOCKET=$RUN/mic.sock
             if [ -f $D/alice_mute.so ] && { [ -f $D/no-alice ] || [ -f $D/no-alice.trying ]; }; then
                 export LD_PRELOAD=\$LD_PRELOAD:$D/alice_mute.so
