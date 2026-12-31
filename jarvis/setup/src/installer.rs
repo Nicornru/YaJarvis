@@ -70,7 +70,7 @@ const ANDROID_REQUIRED: &[&str] = &[
     "vqe-bridge",
     "max-rev5.sh",
 ];
-const ANDROID_OPTIONAL: &[&str] = &["spotcmd", "android-pcm", "alice_mute.so", "vqe_tap.so", "jarvisd.sh"];
+const ANDROID_OPTIONAL: &[&str] = &["spotcmd", "android-pcm", "alice_mute.so", "ring_guard.so", "vqe_tap.so", "jarvisd.sh"];
 const PANEL_PORTS: &[u16] = &[8080, 8088, 8081, 8090];
 const STOP_OLD_JARVIS_SH: &str = r#"if [ -x "$d/jarvisd.sh" ]; then
     pids=""
@@ -281,7 +281,11 @@ impl Speaker {
         if self.mini1_pcm && !files.contains_key("mini1-pcm") {
             return Err("Для этой Мини 1 нужен пакет с проигрывателем mini1-pcm".into());
         }
-        let needed = Footprint::from_files(files, &self.userland, &self.storage.present_models, self.mini1_pcm);
+        let mut needed = Footprint::from_files(files, &self.userland, &self.storage.present_models, self.mini1_pcm);
+        if self.android_mode == "max-rev5" {
+            // Отдельная исполняемая копия ядра с настройками DNS в каталоге превью.
+            needed.flash_kib += files.get("jarvisd").copied().unwrap_or(0).div_ceil(4096) * 4;
+        }
         self.need_mb = Some(needed.flash_kib.div_ceil(1024));
         let flash_ok = self.storage.flash_kib + self.storage.previous_kib >= needed.flash_kib;
         let temp_ok = self.storage.temp_kib >= needed.temp_kib;
@@ -1370,9 +1374,9 @@ fn classify_android(
             problems,
         };
     }
-    if root && has_maind {
+    if root && has_maind && model_id == "station1" && sdk == Some(23) {
         notes.push(
-            "Экспериментальная установка для Станции 1 (Android 6): ядро, кольцо I2C, вывод звука, биометрия jarvis-bio, dns-stub и Bionic spotcmd."
+            "Экспериментальная установка для Станции 1 (Android 6): ядро, кольцо I2C, вывод звука, биометрия jarvis-bio, dns-stub и Bionic spotcmd. При наличии /data/dropbear/start.sh добавится автозапуск с резервной копией. Режим без Алисы включается отдельно."
                 .into(),
         );
         return AndroidClassification {
@@ -1470,6 +1474,9 @@ const ANDROID_PROCESS_SH: &str = r#"jarvis_pids() {
         [ "$comm" = "$1" ] || continue
         exe=$(readlink "$proc/exe" 2>/dev/null) || continue
         case "$exe" in
+            "$d/dns/core/jarvisd"|"$d/dns/core/jarvisd (deleted)")
+                [ "$1" = jarvisd ] || continue
+                echo "${proc##*/}"; found=0 ;;
             "$d/$1"|"$d/$1 (deleted)") echo "${proc##*/}"; found=0 ;;
         esac
     done
@@ -1494,9 +1501,17 @@ fn android_uninstall_script(preview: bool) -> String {
         (ANDROID_ROOT_DIR, r#"stop_jarvis_process dns-stub
 if [ -x "$d/max-mic.sh" ]; then sh "$d/max-mic.sh" off || true; fi"#)
     };
+    let cleanup = if preview { "" } else {
+        r#"if [ -f "$d/data/.station1" ]; then
+    [ -x "$d/data/jarvisd.sh" ] || exit 1
+    /system/bin/sh "$d/data/jarvisd.sh" detach-android || exit 1
+fi"#
+    };
     format!(r#"set -eu
 d={dir}
+[ ! -L "$d" ] && [ ! -L "$d/data" ] || exit 1
 {ANDROID_PROCESS_SH}
+{cleanup}
 stop_jarvis_process jarvisd
 {stop}
 rm -rf "$d"
@@ -2447,31 +2462,25 @@ fi"#
         ""
     };
     let quiet_block = if mode == "station1-root" {
-        r#"if [ -f "$s/alice_mute.so" ]; then
-    cp -f "$s/alice_mute.so" "$data/alice_mute.so.new"
-    chmod 644 "$data/alice_mute.so.new"
-    mv -f "$data/alice_mute.so.new" "$data/alice_mute.so"
-fi
-if [ -f "$s/ring_guard.so" ]; then
-    cp -f "$s/ring_guard.so" "$data/ring_guard.so.new"
-    chmod 644 "$data/ring_guard.so.new"
-    mv -f "$data/ring_guard.so.new" "$data/ring_guard.so"
-fi
-if [ -f "$s/vqe_tap.so" ]; then
-    cp -f "$s/vqe_tap.so" "$data/vqe_tap.so.new"
-    chmod 644 "$data/vqe_tap.so.new"
-    mv -f "$data/vqe_tap.so.new" "$data/vqe_tap.so"
-fi
-if [ -f "$s/jarvisd.sh" ]; then
-    cp -f "$s/jarvisd.sh" "$data/jarvisd.sh"
-    chmod 755 "$data/jarvisd.sh"
+        r#"for f in alice_mute.so ring_guard.so vqe_tap.so; do
+    [ -f "$s/$f" ] || continue
+    cp -f "$s/$f" "$data/$f.new"
+    chmod 644 "$data/$f.new"
+    mv -f "$data/$f.new" "$data/$f"
+done
+if [ -f "$s/jarvisd.sh" ] && [ -x /system/bin/busybox-smp ]; then
+    /system/bin/sh -n "$s/jarvisd.sh"
+    cp -f "$s/jarvisd.sh" "$data/jarvisd.sh.new"
+    chmod 755 "$data/jarvisd.sh.new"
+    mv -f "$data/jarvisd.sh.new" "$data/jarvisd.sh"
     if [ ! -e "$data/jarvisd" ]; then ln -s "$d/jarvisd" "$data/jarvisd"; fi
-    if [ -f /data/dropbear/start.sh ] && ! grep -q "jarvisd.sh boot" /data/dropbear/start.sh; then
-        echo "/system/bin/sh $data/jarvisd.sh boot > /dev/null 2>&1 &" >> /data/dropbear/start.sh
-    fi
+    touch "$data/.station1"
+    /system/bin/sh "$data/jarvisd.sh" enable-boot || echo YJ_BOOT_UNAVAILABLE
+else
+    echo YJ_BOOT_UNAVAILABLE
 fi
-if [ -x "$data/jarvisd.sh" ]; then
-    /system/bin/sh "$data/jarvisd.sh" stop >/dev/null 2>&1 || true
+if [ -x "$data/jarvisd.sh" ] && [ -f "$data/.station1" ]; then
+    /system/bin/sh "$data/jarvisd.sh" stop
 fi"#
     } else {
         ""
@@ -2484,8 +2493,12 @@ fi"#
     format!(
         r#"set -eu
 d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
-mkdir -p "$data" /tmp/jarvisd
-chmod 755 /tmp/jarvisd
+[ ! -L "$d" ] && [ ! -L "$data" ] || exit 1
+mkdir -p "$data"
+if [ ! -x /system/bin/busybox-smp ]; then
+    mkdir -p /tmp/jarvisd
+    chmod 755 /tmp/jarvisd
+fi
 {ANDROID_PROCESS_SH}
 if [ -f "$d/jarvisd" ]; then
     cp -f "$d/jarvisd" "$d/jarvisd.prev"
@@ -2524,8 +2537,7 @@ setsid "$d/dns-stub" "$dns1" "$dns2" </dev/null >>"$d/dns-stub.log" 2>&1 &
 sleep 1
 {mic_block}
 stop_jarvis_process jarvisd
-if [ -x "$data/jarvisd.sh" ]; then
-    # Станция 1: loop → jarvis-supervisor → jarvisd (с -mic /dev/jarvisd/mic.sock).
+if [ -f "$data/.station1" ] && [ -x "$data/jarvisd.sh" ]; then
     /system/bin/sh "$data/jarvisd.sh" start
 else
     setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &
@@ -2700,7 +2712,7 @@ async fn stage_install_android(
         backup.is_some() && sp.android_mode != "max-rev5",
         apply_seed,
     );
-    let _out = run_script_conn(
+    let output = run_script_conn(
         app,
         conn,
         sp.su_bin.as_deref(),
@@ -2710,6 +2722,11 @@ async fn stage_install_android(
         &script,
     )
     .await?;
+    if output.lines().any(|line| line.trim() == "YJ_BOOT_UNAVAILABLE") {
+        let msg = "Автозапуск Станции 1 недоступен. Проверьте busybox-smp и /data/dropbear/start.sh. Режим без Алисы не включён.";
+        app.log(msg);
+        app.job.lock().unwrap().warning = msg.into();
+    }
     if sp.android_mode == "max-rev5" {
         app.job.lock().unwrap().warning = format!(
             "Превью без root установлено в {ANDROID_REV5_DIR}. Чтобы открыть панель: adb forward tcp:18081 tcp:8081 и sh {ANDROID_REV5_DIR}/max-rev5.sh --panel (или --voice)."
@@ -2892,12 +2909,19 @@ fn android_restore_script(stage: &str) -> String {
         r#"set -eu
 {ANDROID_PROCESS_SH}
 d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
+if [ -f "$data/.station1" ] && [ -x "$data/jarvisd.sh" ]; then
+    /system/bin/sh "$data/jarvisd.sh" stop
+fi
 stop_jarvis_process jarvisd
 cp -rf "$s/backup/." "$data/"
 chmod 600 "$data/settings.json" "$data/plugins.json" "$data/restore-plugins.json" 2>/dev/null || true
 chmod 600 "$data"/plugins-data/*.json "$data"/plugins/*/data.json 2>/dev/null || true
 sync
-setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &"#
+if [ -f "$data/.station1" ] && [ -x "$data/jarvisd.sh" ]; then
+    /system/bin/sh "$data/jarvisd.sh" start
+else
+    setsid "$d/jarvisd" -data "$data" -listen 0.0.0.0:8080 </dev/null >>"$d/jarvisd.log" 2>&1 &
+fi"#
     )
 }
 
@@ -3817,6 +3841,10 @@ mod mic_and_script_tests {
         );
         assert_eq!(st1.mode, "station1-root");
         assert!(st1.problems.is_empty());
+        let other = classify_android(
+            "arm64", 0, "duomax", "yandexstation_duo", Some(30), "", "", true, "unreadable", None,
+        );
+        assert_eq!(other.mode, "duomax-root");
 
         let duo = classify_android(
             "arm64", 0, "duomax", "yandexstation_duo", Some(30), "", "", false, "unreadable", None,
@@ -3862,6 +3890,10 @@ mod mic_and_script_tests {
             (22, "jarvisd", "/app/jarvisd"),
             (33, "jarvisd", "/app/jarvisd (deleted)"),
             (44, "dns-stub", "/app/dns-stub"),
+            (55, "jarvisd", "/app/dns/core/jarvisd"),
+            (66, "jarvisd", "/app/dns/core/jarvisd (deleted)"),
+            (77, "jarvisd", "/other/dns/core/jarvisd"),
+            (88, "jarvisd", "/app/dns/other/jarvisd"),
         ] {
             let proc = scratch.0.join(i.to_string());
             fs::create_dir(&proc).unwrap();
@@ -3873,7 +3905,7 @@ mod mic_and_script_tests {
             .arg(format!("set -eu\nd=/app\n{functions}\njarvis_pids jarvisd"))
             .output().unwrap();
         assert!(out.status.success());
-        assert_eq!(out.stdout, b"22\n33\n");
+        assert_eq!(out.stdout, b"22\n33\n55\n66\n");
     }
 
     #[test]
@@ -3909,6 +3941,11 @@ mod mic_and_script_tests {
         assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" stop"));
         assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" start"));
         assert!(!station1.contains("pidof"));
+        assert!(station1.contains("enable-boot"));
+        assert!(station1.contains("ring_guard.so"));
+        assert!(android_uninstall_script(false).contains("detach-android"));
+        assert!(!android_uninstall_script(true).contains("detach-android"));
+        assert!(android_restore_script("/stage").contains("jarvisd.sh\" start"));
         assert!(!with_mic.contains("jarvisd.sh\" stop"));
     }
 
@@ -3994,7 +4031,7 @@ mod mic_and_script_tests {
         }
         let scratch = Scratch::new().unwrap();
         let sums = unpack_android(buf, &scratch.0).unwrap();
-        for name in ["alice_mute.so", "vqe_tap.so", "jarvisd.sh"] {
+        for name in ["alice_mute.so", "ring_guard.so", "vqe_tap.so", "jarvisd.sh"] {
             assert!(sums.contains_key(name), "{name}");
             assert!(scratch.0.join(name).is_file(), "{name}");
         }

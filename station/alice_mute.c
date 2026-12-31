@@ -20,7 +20,9 @@ typedef int (*spotter_next_fn)(void *, void **);
 
 static int quiet_on(void) {
     const char *v = getenv("JARVIS_ALICE_QUIET");
-    return v && v[0] == '1';
+    const char *active = getenv("JARVIS_QUIET_ACTIVE");
+    // Удаление флага возвращает управление Алисе без перезагрузки и перезапуска maind.
+    return v && !strcmp(v, "1") && active && access(active, F_OK) == 0;
 }
 
 static void note(const char *text) {

@@ -362,7 +362,8 @@ pub async fn state(
                      "onboarded": s.onboarded},
         "panel": &s.panel,
         "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,
-                       "no_alice_supported": !crate::hardware::is_android() || station1_quiet,
+                       "no_alice_supported": !crate::hardware::is_android()
+                            || (station1_quiet && (quiet_desired || quiet_active || crate::vqe_ctl::android_quiet_ready(&app.data_dir).is_ok())),
                        "vqe_fallback_raw": vqe_st.as_ref().is_some_and(|st| st.fallback_raw),
                        "vqe_preset": vqe_st.as_ref().map(|st| st.preset.as_str()).filter(|p| !p.is_empty()),
                        "reboot_required": if station1_quiet { quiet_desired != quiet_active } else if s.standalone_no_alice { alice_running } else { vqe_active },

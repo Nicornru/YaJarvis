@@ -1155,6 +1155,20 @@ pub async fn room_eq(State(app):State<App>) -> Response {
     }
 }
 
+pub async fn mic_level(State(app): State<App>) -> Response {
+    // Только по кнопке. Не блокируем опрос состояния панели.
+    static PROBE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let Ok(permit) = PROBE.try_acquire() else { return bad("Измерение уже идёт"); };
+    let mic = app.engine.mic.clone();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        mic.probe(Duration::from_millis(1200))
+    }).await {
+        Ok(v) => reply(StatusCode::OK, v),
+        Err(_) => bad("Не удалось измерить уровень микрофона"),
+    }
+}
+
 pub async fn vqe_get() -> Json<Value> {
     let st = tokio::task::spawn_blocking(crate::vqe_ctl::status)
         .await
@@ -1230,15 +1244,15 @@ pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool
             }
         }
     }
+    if crate::vqe_ctl::android_station1() {
+        // На Станции 1 режим применяется только при загрузке: хук alice_mute ставится в maind до старта голосового процесса.
+        return Ok((false, enabled != crate::vqe_ctl::android_quiet_active()));
+    }
     if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
         s.standalone_no_alice = enabled;
         Ok(())
     }) {
         return Err(e.to_string());
-    }
-    if crate::vqe_ctl::android_station1() {
-        // На Станции 1 режим применяется только при загрузке: хук alice_mute ставится в maind до старта голосового процесса.
-        return Ok((false, enabled != crate::vqe_ctl::android_quiet_active()));
     }
     #[cfg(unix)]
     {

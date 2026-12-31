@@ -36,12 +36,6 @@ chmod +x "$tools/cc" "$tools/ar"
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -Wl,--version-script=station/vqe_tap.map -o "$tools/vqe_tap-arm64.so" station/vqe_tap.c -ldl
 export JARVIS_TAP_ARMHF_PATH="$tools/vqe_tap-armhf.so"
 export JARVIS_TAP_ARM64_PATH="$tools/vqe_tap-arm64.so"
-# alice_mute.so для Станции 1 собирается NDK-clang'ом (bionic): только если NDK задан, релизная сборка без него не меняется.
-if [ -n "${ANDROID_NDK_HOME:-}" ]; then
-    for clang in "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android23-clang; do
-        [ -x "$clang" ] && "$clang" -shared -fPIC -O2 -s -o "$tools/alice_mute.so" station/alice_mute.c -ldl && "$clang" -shared -fPIC -O2 -s -o "$tools/ring_guard.so" station/ring_guard.c -ldl && break
-    done
-fi
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -o "$tools/spotcmd" station/spotcmd.c -ldl
 "$ZIG" cc -target aarch64-linux-gnu.2.30 -O2 -s -o "$tools/spotcmd-arm64" station/spotcmd.c -ldl
 if [ -d "$(rustc --print target-libdir --target armv7-unknown-linux-gnueabihf)" ]; then
@@ -99,13 +93,9 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     cp "$release/jarvis" "$stage/jarvisd"
     cp "$release/jarvis-supervisor" "$stage/"
     cp "$tools"/vqe_tap-*.so "$tools"/jarvis-vqe-* "$tools"/jarvis-bio-* "$tools/spotcmd" "$tools/mini1-pcm" models/wake.bin models/oww.bin models/wake_oww.bin "$stage/"
-    [ ! -f "$tools/alice_mute.so" ] || cp "$tools/alice_mute.so" "$stage/"
-    [ ! -f "$tools/ring_guard.so" ] || cp "$tools/ring_guard.so" "$stage/"
     for file in jarvisd.sh S98jarvisd; do tr -d '\r' < "station/$file" > "$stage/$file"; done
     rm -f "$out/station-$arch.zip"
     (cd "$stage" && zip -q "$out/station-$arch.zip" jarvisd jarvis-supervisor vqe_tap-*.so jarvis-vqe-* jarvis-bio-* spotcmd mini1-pcm wake.bin oww.bin wake_oww.bin jarvisd.sh S98jarvisd)
-    [ ! -f "$stage/alice_mute.so" ] || (cd "$stage" && zip -q "$out/station-$arch.zip" alice_mute.so)
-    [ ! -f "$stage/ring_guard.so" ] || (cd "$stage" && zip -q "$out/station-$arch.zip" ring_guard.so)
     cp "$stage/jarvisd" "$out/jarvisd-$arch"
     core_assets="$core_assets jarvisd-$arch"
     bytes=$(wc -c < "$stage/jarvisd" | tr -d '[:space:]')
@@ -114,8 +104,6 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
 done
 printf ']}\n' >> "$manifest"
 cp "$tools/vqe_tap-arm64.so" "$tools/vqe_tap-armhf.so" "$tools/jarvis-vqe-arm64" "$tools/jarvis-vqe-armhf" "$tools/jarvis-bio-arm64" "$tools/jarvis-bio-armhf" "$out/"
-[ ! -f "$tools/alice_mute.so" ] || cp "$tools/alice_mute.so" "$out/"
-[ ! -f "$tools/ring_guard.so" ] || cp "$tools/ring_guard.so" "$out/"
 tr -d '\r' < station/jarvisd.sh > "$out/jarvisd.sh"
 for file in install.sh install.ps1; do
     sed "s#__REPO__#$REPO#g" "installer/$file" | tr -d '\r' > "$out/$file"

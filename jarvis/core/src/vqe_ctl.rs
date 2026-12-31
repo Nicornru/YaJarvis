@@ -401,36 +401,43 @@ fn verify_android_quiet_ready_at(
     data_dir: &std::path::Path,
     expected_userland: Option<&str>,
 ) -> Result<(), String> {
-    let script_path = data_dir.join("jarvisd.sh");
-    if !script_path.is_file() {
-        return Ok(());
-    }
-    let script = std::fs::read_to_string(&script_path).unwrap_or_default();
-    if !script.contains("android_quiet_begin")
-        || !script.contains("alice_mute.so")
-        || !script.contains("no-alice.active")
+    let script = std::fs::read_to_string(data_dir.join("jarvisd.sh")).unwrap_or_default();
+    if !script.contains("android_quiet_begin") || !script.contains("no-alice.active")
+        || !script.contains("detach-android")
     {
-        return Err(
-            "Служба запуска jarvisd.sh устарела и не поддерживает режим без Алисы — обновите Джарвиса через панель или установщик."
-                .into(),
-        );
+        return Err("Чтобы включить режим без Алисы, установите новую службу jarvisd.sh через установщик.".into());
     }
-    let mute_path = data_dir.join("alice_mute.so");
-    if !mute_path.is_file() {
-        return Err(
-            "Режим без Алисы пока недоступен на этой колонке: нет модуля alice_mute.so. Обновите Джарвиса через панель или установщик."
-                .into(),
-        );
+    for module in ["alice_mute.so", "vqe_tap.so"] {
+        let path = data_dir.join(module);
+        if !path.is_file() {
+            return Err(format!("Для режима без Алисы нужен модуль {module}. Обновите Джарвиса установщиком."));
+        }
+        if expected_userland.is_none() || elf_userland(&path) != expected_userland {
+            return Err(format!("Проверьте архитектуру модуля {module}. Обновите Джарвиса установщиком."));
+        }
     }
-    if let (Some(expected), Some(actual)) = (expected_userland, elf_userland(&mute_path))
-        && expected != actual
-    {
-        return Err(
-            "Модуль alice_mute.so собран под другую архитектуру — обновите Джарвиса через панель или установщик."
-                .into(),
-        );
+    if data_dir.join("no-mic").exists() || data_dir.join("disabled").exists() {
+        return Err("Для режима без Алисы включите автозапуск и микрофон Джарвиса.".into());
     }
     Ok(())
+}
+
+/// Проверяет фактическую запись автозапуска, в том числе после правки start.sh владельцем.
+pub fn android_quiet_ready(data_dir: &Path) -> Result<(), String> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if android_station1() {
+        verify_android_quiet_ready_at(data_dir, detect_station_userland(data_dir))?;
+        let line = format!("/system/bin/sh {}/jarvisd.sh boot > /dev/null 2>&1 &", data_dir.display());
+        if data_dir.join(".station1").is_file() && data_dir.join("jarvisd").is_file()
+            && Path::new("/system/bin/busybox-smp").is_file()
+            && std::fs::read_to_string("/data/dropbear/start.sh")
+                .is_ok_and(|s| s.lines().any(|entry| entry == line))
+        {
+            return Ok(());
+        }
+    }
+    let _ = data_dir;
+    Err("Для режима без Алисы нужен рабочий автозапуск Станции 1.".into())
 }
 
 /// Проверяет готовность колонки к безопасному включению режима «Без Алисы».
@@ -440,8 +447,7 @@ pub fn verify_no_alice_ready(data_dir: &std::path::Path) -> Result<(), String> {
     {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if android_station1() {
-            let expected = detect_station_userland(data_dir);
-            return verify_android_quiet_ready_at(data_dir, expected);
+            return android_quiet_ready(data_dir);
         }
         #[cfg(target_os = "linux")]
         let expected = detect_station_userland(data_dir);
@@ -998,7 +1004,8 @@ mod tests {
             h[18..20].copy_from_slice(&machine.to_le_bytes());
             h
         };
-        let script = "#!/bin/sh\nandroid_quiet_begin() { :; }\nalice_mute.so\nno-alice.active\n";
+        assert!(verify_android_quiet_ready_at(&dir, Some("arm64")).is_err());
+        let script = "#!/bin/sh\nandroid_quiet_begin() { :; }\nalice_mute.so\nno-alice.active\ndetach-android\n";
         std::fs::write(dir.join("jarvisd.sh"), script).unwrap();
         let err = verify_android_quiet_ready_at(&dir, Some("arm64")).unwrap_err();
         assert!(err.contains("alice_mute.so"), "{err}");
@@ -1013,7 +1020,11 @@ mod tests {
         assert!(err.contains("режим без Алисы"), "{err}");
 
         std::fs::write(dir.join("jarvisd.sh"), script).unwrap();
+        assert!(verify_android_quiet_ready_at(&dir, Some("arm64")).unwrap_err().contains("vqe_tap.so"));
+        write_executable_atomic(&dir.join("vqe_tap.so"), &elf(2, 183)).unwrap();
         assert!(verify_android_quiet_ready_at(&dir, Some("arm64")).is_ok());
+        std::fs::write(dir.join("no-mic"), b"").unwrap();
+        assert!(verify_android_quiet_ready_at(&dir, Some("arm64")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

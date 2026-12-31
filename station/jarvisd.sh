@@ -14,8 +14,10 @@ MAIND=/system/vendor/quasar/maind
 # /system там не пишем, launcher Алисы не перезапускаем (колонка уходит в перезагрузку), поэтому хук
 # ставится bind-mount'ом обёртки поверх maind, а перезапускается только голосовой процесс (platformd).
 ANDROID=0
+SHELL_BIN=/bin/sh
 if [ -x /system/bin/linker64 ] && [ -x /system/bin/busybox-smp ]; then
     ANDROID=1
+    SHELL_BIN=/system/bin/sh
     RUN=/dev/jarvisd
     BOOT_SCRIPT=/data/dropbear/start.sh
     # launcher возвращает голосовой процесс с нарастающей паузой, поэтому убиваем его не чаще раза в 10 минут
@@ -33,7 +35,7 @@ else
     start_stop_daemon() { start-stop-daemon "$@"; }
 fi
 # Установка station1-root (Android): бинарники в /data/local/jarvis, данные и флаги — в data/ (ядро получает -data data/).
-if [ ! -x "$D/jarvisd" ] && [ -d /data/local/jarvis/data ] && [ -x /data/local/jarvis/jarvisd ]; then
+if [ "$ANDROID" = 1 ] && [ "$0" = /data/local/jarvis/data/jarvisd.sh ]; then
     D=/data/local/jarvis/data
 fi
 NO_ALICE=$D/no-alice
@@ -54,7 +56,25 @@ CLOCK_DAT=/data/quasar/data/clock_display_settings.dat
 CLOCK_BAK=$D/clock_display_settings.dat.bak
 
 mounted() { grep -q " $1 " /proc/mounts; }
-running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+# В Android номер из старого pid-файла мог уже перейти другому процессу.
+owns_pid() {
+    case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ "$ANDROID" = 1 ] || return 0
+    exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
+    case "$exe" in
+        "$D/jarvisd"|"$D/jarvisd (deleted)"|"/data/local/jarvis/jarvisd"|"/data/local/jarvis/jarvisd (deleted)"|"$D/jarvis-supervisor"|"$D/jarvis-supervisor (deleted)") return 0 ;;
+        /system/bin/sh|/system/bin/mksh|/bin/sh)
+            tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null |
+                awk -v file="$D/jarvisd.sh" 'NR == 2 { script = $0 == file } NR == 3 { loop = $0 == "loop" } END { exit !(script && loop) }'
+            return $? ;;
+    esac
+    return 1
+}
+running() {
+    [ -f "$1" ] || return 1
+    owner_pid=$(cat "$1" 2>/dev/null)
+    owns_pid "$owner_pid" && kill -0 "$owner_pid" 2>/dev/null
+}
 
 # Процесс $1 (/proc/PID) — голосовой процесс Алисы: maind --platformd (Станция 1, 2) или --cucumber (Миди).
 is_voice_proc() {
@@ -119,7 +139,7 @@ android_quiet_begin() {
         quiet_fail "прошлая загрузка прервалась до подтверждения режима"
     fi
     [ -f "$NO_ALICE" ] || return 0
-    if [ -f "$D/disabled" ] || [ ! -f "$D/alice_mute.so" ] || [ ! -f "$D/vqe_tap.so" ]; then
+    if [ -f "$D/disabled" ] || [ -f "$D/no-mic" ] || [ ! -f "$D/alice_mute.so" ] || [ ! -f "$D/vqe_tap.so" ]; then
         quiet_fail "нет alice_mute.so или vqe_tap.so"
         return 0
     fi
@@ -142,19 +162,19 @@ voice_quiet_loaded() {
 }
 
 android_quiet_healthy() {
-    running "$PID" || pidof jarvisd >/dev/null 2>&1 || return 1
-    [ -s "$RUN/mic.sock.seen" ] || return 1
+    running "$PID" || return 1
     port=$(cat "$RUN/port" 2>/dev/null)
     case "$port" in '' | *[!0-9]*) return 1 ;; esac
-    /system/bin/busybox-smp wget -q -T 3 -O - "http://127.0.0.1:$port/healthz" 2>/dev/null |
-        grep -q '"ready":true' || return 1
-    /system/bin/busybox-smp ip addr show wlan0 2>/dev/null | grep -q 'inet ' || return 1
+    health=$(/system/bin/busybox-smp wget -q -T 3 -O - "http://127.0.0.1:$port/healthz" 2>/dev/null) || return 1
+    # Достаточно локального ответа нашего ядра и свежих кадров. Wi-Fi может ещё подключаться.
+    echo "$health" | grep -q '"ready":true' || return 1
+    echo "$health" | grep -q '"mic":true' || return 1
     voice_quiet_loaded || return 1
     return 0
 }
 
 # Ждёт готовности до ~2 минут. Успех — возвращает постоянный флаг no-alice;
-# провал — снимает попытку и перезагружает колонку в обычный совместный режим.
+# При сбое alice_mute сразу отдаёт активацию Алисе. Перезапускается только Джарвис.
 android_quiet_watch() {
     i=0
     while [ "$i" -lt 24 ]; do
@@ -163,7 +183,7 @@ android_quiet_watch() {
         if android_quiet_healthy; then
             [ -f "$NO_ALICE_TRY" ] || return 0
             touch "$QUIET_ACTIVE"
-            mv -f "$NO_ALICE_TRY" "$NO_ALICE"
+            mv -f "$NO_ALICE_TRY" "$NO_ALICE" || break
             echo "$(date) no-alice: тихий режим подтверждён" >>"$LOG"
             sync
             return 0
@@ -171,11 +191,10 @@ android_quiet_watch() {
         i=$((i + 1))
     done
     [ -f "$NO_ALICE_TRY" ] || return 0
-    quiet_fail "проверка после загрузки не пройдена (Jarvis, микрофон, сеть или хук)"
-    sleep 2
-    /system/bin/busybox-smp reboot -f 2>/dev/null ||
-        /system/bin/reboot 2>/dev/null ||
-        reboot -f 2>/dev/null
+    quiet_fail "не удалось подтвердить работу ядра, микрофона и модуля Алисы"
+    if [ ! -f "$D/disabled" ] && running "$LOOP"; then
+        stop && start
+    fi
 }
 
 no_alice_on() {
@@ -312,6 +331,11 @@ midi_clock_handover() {
 android_hook_on() {
     [ -f "$D/no-mic" ] && return 0
     [ -f "$D/vqe_tap.so" ] || return 0
+    [ -x "$MAIND" ] || return 0
+    # Не подменяем чужое монтирование и не запускаем 64-битные модули в 32-битном процессе.
+    if ! mounted "$MAIND"; then
+        [ "$(/system/bin/busybox-smp od -An -tu1 -j4 -N1 "$MAIND" | tr -d ' ')" = 2 ] || return 0
+    fi
     mkdir -p "$D/real"
     # Настоящий maind копируем файлом ДО подмены: иначе обёртка запустила бы сама себя. Второй bind-mount
     # не подходит: новое монтирование поверх maind распространяется на «пир» и зацикливает запуск.
@@ -329,11 +353,15 @@ for arg in "\$@"; do
     case "\$arg" in
     --platformd | --cucumber)
         if [ -f $D/vqe_tap.so ]; then
-            export LD_PRELOAD=$D/vqe_tap.so:$D/ring_guard.so
+            export LD_PRELOAD=$D/vqe_tap.so
+            if [ -f $D/ring_guard.so ]; then
+                export LD_PRELOAD=\$LD_PRELOAD:$D/ring_guard.so
+            fi
             export JARVIS_MIC_SOCKET=$RUN/mic.sock
-            if [ -f $D/alice_mute.so ] && { [ -f $D/no-alice ] || [ -f $D/no-alice.trying ]; }; then
+            if [ -f $D/alice_mute.so ] && [ -f $QUIET_ACTIVE ]; then
                 export LD_PRELOAD=\$LD_PRELOAD:$D/alice_mute.so
                 export JARVIS_ALICE_QUIET=1
+                export JARVIS_QUIET_ACTIVE=$QUIET_ACTIVE
                 export JARVIS_QUIET_LOG=$RUN/alice-mute.log
             fi
         fi
@@ -343,12 +371,14 @@ done
 exec $D/real/maind "\$@"
 EOF
     chmod 755 "$RUN/maind-wrapper.new"
-    # Смонтированный файл заменяем на месте только если обёртка изменилась
-    if [ ! -f "$RUN/maind-wrapper" ] || ! cmp -s "$RUN/maind-wrapper" "$RUN/maind-wrapper.new"; then
-        cat "$RUN/maind-wrapper.new" > "$RUN/maind-wrapper" && chmod 755 "$RUN/maind-wrapper"
+    if mounted "$MAIND"; then
+        rm -f "$RUN/maind-wrapper.new"
+        [ "$MAIND" -ef "$RUN/maind-wrapper" ] || return 0
+    else
+        "$SHELL_BIN" -n "$RUN/maind-wrapper.new" || return 0
+        mv -f "$RUN/maind-wrapper.new" "$RUN/maind-wrapper" || return 0
+        mount --bind "$RUN/maind-wrapper" "$MAIND" || return 0
     fi
-    rm -f "$RUN/maind-wrapper.new"
-    mounted "$MAIND" || mount --bind "$RUN/maind-wrapper" "$MAIND" || return 0
     # Алиса могла стартовать раньше нас или держит прежнюю версию библиотеки
     restart_voice install
 }
@@ -382,16 +412,42 @@ restart_voice() {
 }
 
 android_hook_off() {
-    while mounted "$MAIND"; do umount "$MAIND" || return 1; done
+    mounted "$MAIND" || return 0
+    [ -f "$RUN/maind-wrapper" ] && [ "$MAIND" -ef "$RUN/maind-wrapper" ] || return 1
+    umount "$MAIND" && ! mounted "$MAIND"
 }
 
-# Убирает нашу строку из скрипта запуска, остальное в нём не трогаем.
-android_boot_script_off() {
-    grep -q 'jarvisd.sh boot' "$BOOT_SCRIPT" 2>/dev/null || return 0
-    grep -v 'jarvisd.sh boot' "$BOOT_SCRIPT" >"$RUN/boot-script.new" && sh -n "$RUN/boot-script.new" &&
-        cat "$RUN/boot-script.new" >"$BOOT_SCRIPT"
-    rm -f "$RUN/boot-script.new"
-}
+# Меняем только свою точную строку. Копия для отката и новый файл
+# находятся рядом с оригиналом, чтобы замена не прерывала запуск SSH.
+android_boot_script() (
+    [ "$ANDROID" = 1 ] && [ "$D" = /data/local/jarvis/data ] || exit 1
+    file="$BOOT_SCRIPT"
+    line="/system/bin/sh $D/jarvisd.sh boot > /dev/null 2>&1 &"
+    [ ! -L "$file" ] || exit 1
+    if [ ! -f "$file" ]; then [ "$1" = off ]; exit $?; fi
+    if grep -Fqx "$line" "$file"; then
+        [ "$1" = on ] && exit 0
+    else
+        [ "$1" = off ] && exit 0
+    fi
+    set -e
+    tmp="$file.yajarvis.$$"
+    [ ! -e "$tmp" ] && [ ! -L "$tmp" ]
+    trap 'rm -f "$tmp"' EXIT
+    cp -p "$file" "$tmp"
+    if [ "$1" = on ]; then
+        bak="$file.pre-yajarvis"
+        [ ! -L "$bak" ]
+        if [ ! -e "$bak" ]; then cp -p "$file" "$bak"; fi
+        [ -f "$bak" ]
+        if [ -s "$file" ] && [ -n "$(tail -c 1 "$file")" ]; then printf '\n' >> "$tmp"; fi
+        printf '%s\n' "$line" >> "$tmp"
+    else
+        awk -v line="$line" '$0 != line' "$file" > "$tmp"
+    fi
+    "$SHELL_BIN" -n "$tmp"
+    mv -f "$tmp" "$file"
+)
 
 mic_on() {
     if [ "$ANDROID" = 1 ]; then
@@ -441,7 +497,12 @@ legacy_loop() {
     while [ ! -f "$D/disabled" ]; do
         [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
         apply_update
-        "$D/jarvisd" -data "$D" -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
+        if [ "$ANDROID" = 1 ]; then
+            rm -f "$RUN/port"
+            "$D/jarvisd" -data "$D" -listen 0.0.0.0:8080 -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
+        else
+            "$D/jarvisd" -data "$D" -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
+        fi
         echo $! > "$PID"
         wait $!
         sleep 3
@@ -458,11 +519,11 @@ loop() {
 
 start() {
     mkdir -p "$RUN"
-    [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
+    [ "$ANDROID" = 0 ] && [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
-    start_stop_daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
+    start_stop_daemon -S -b -m -p "$LOOP" -x "$SHELL_BIN" -- "$D/jarvisd.sh" loop
 }
 
 stop() {
@@ -470,7 +531,7 @@ stop() {
     for f in "$LOOP" "$PID" "$VQE_PID"; do
         if [ -f "$f" ]; then
             p=$(cat "$f" 2>/dev/null)
-            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+            if owns_pid "$p" && kill -0 "$p" 2>/dev/null; then
                 kill "$p" 2>/dev/null
                 pids="$pids $p"
             fi
@@ -492,7 +553,7 @@ stop() {
         done
         killed=0
         for p in $pids; do
-            if kill -0 "$p" 2>/dev/null; then
+            if owns_pid "$p" && kill -0 "$p" 2>/dev/null; then
                 kill -9 "$p" 2>/dev/null
                 killed=1
             fi
@@ -574,13 +635,25 @@ dns_stub_on() {
 }
 
 case "$1" in
+enable-boot) android_boot_script on ;;
+detach-android)
+    [ "$ANDROID" = 1 ] && [ "$D" = /data/local/jarvis/data ] || exit 1
+    android_boot_script off || exit 1
+    android_hook_off || exit 1
+    touch "$D/disabled" || exit 1
+    rm -f "$NO_ALICE_TRY" "$NO_ALICE" "$QUIET_ACTIVE"
+    stop
+    restart_voice remove
+    exit 0
+    ;;
 boot)
     [ -f "$D/disabled" ] && exit 0
     mkdir -p "$RUN"
+    if [ "$ANDROID" = 1 ] && running "$LOOP"; then exit 0; fi
     [ "$ANDROID" = 1 ] && android_quiet_begin
     dns_stub_on
     # Linux: автозапуск Джарвиса оказался позже Алисы — выключаем её сейчас, иначе флаг не действует.
-    if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
+    if [ "$ANDROID" = 0 ] && [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
         echo "$(date) no-alice: Алиса запустилась раньше Джарвиса — перезапускаю её без профиля" >>"$LOG"
         stop_quasar
         empty_launch
@@ -588,11 +661,11 @@ boot)
     fi
     mic_on
     start
-    # Watchdog живёт отдельно от jarvisd: проверяет микрофон, хук, сеть и healthz.
+    # Проверка идёт отдельно от jarvisd и не зависит от доступа к сети.
     if [ "$ANDROID" = 1 ] && [ -f "$NO_ALICE_TRY" ]; then
         # -p обязателен: без pid-файла busybox start-stop-daemon считает занятым любой /bin/sh.
         rm -f "$RUN/quiet-watch.pid"
-        start_stop_daemon -S -b -m -p "$RUN/quiet-watch.pid" -x /bin/sh -- "$D/jarvisd.sh" watch-quiet
+        start_stop_daemon -S -b -m -p "$RUN/quiet-watch.pid" -x "$SHELL_BIN" -- "$D/jarvisd.sh" watch-quiet
     fi
     ;;
 watch-quiet) android_quiet_watch ;;
@@ -602,6 +675,7 @@ stop)
     stop
     # /tmp живёт в памяти: при перезагрузке (rcK зовёт S98jarvisd stop) журнал иначе пропадает.
     [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
+    exit 0
     ;;
 restart) stop; start ;;
 reboot)
@@ -655,7 +729,8 @@ uninstall)
         android_hook_off || { echo "не удалось снять хук с $MAIND, удаление прервано" >&2; exit 1; }
         stop
         touch "$D/disabled"
-        android_boot_script_off
+        android_boot_script off || exit 1
+        rm -f "$NO_ALICE_TRY" "$NO_ALICE" "$QUIET_ACTIVE"
         restart_voice remove
         rm -rf "$D" "$RUN"
         sync

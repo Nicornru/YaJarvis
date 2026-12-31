@@ -138,6 +138,25 @@
 
   let modes = $derived(settings.modes || {});
   let vqe = $state.raw(null);
+  let measuring = $state(false);
+  let micResult = $state("");
+  async function measureMics() {
+    if (measuring) return;
+    measuring = true;
+    micResult = "";
+    void checkMics();
+    try {
+      const reading = await api("POST", "/api/hw/mic-level", {}, { signal });
+      if (reading.muted) micResult = "Микрофон выключен.";
+      else if (!reading.frames) micResult = "За 1,2 секунды звук от микрофона не поступил.";
+      else if (reading.level_dbfs == null) micResult = "Кадры поступают, сигнал нулевой.";
+      else micResult = reading.level_dbfs + " дБFS · " + (reading.heard ? "Сигнал есть." : "Тихо. Повторите проверку во время речи.");
+    } catch (error) {
+      if (!signal.aborted) micResult = error.message || "Не удалось измерить уровень.";
+    } finally {
+      measuring = false;
+    }
+  }
   function patchMode(key,value) {
     // Только изменённое: остальное с тех пор могли поменять голосом.
     return save("modes."+key,()=>({modes:{[key]:value}}),"Настройки сохранены");
@@ -607,11 +626,14 @@
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}
   <div class="f">
     <label for="mic-check">Микрофоны</label>
-    <button id="mic-check" type="button" class="btn" onclick={checkMics}>Проверить</button>
+    <button id="mic-check" type="button" class="btn" onclick={measureMics} disabled={measuring}>{measuring ? "Измеряю…" : "Проверить"}</button>
+    <small aria-live="polite">
+      {#if measuring}Говорите в течение 1,2 секунды.{:else if micResult}{micResult}{:else}Уровень звука измеряется без сохранения записи.{/if}
+    </small>
     <small>
       {#if vqe?.mic_health?.length}
         {#each vqe.mic_health as value,i}<span class:err={value<0.5}>{i ? " · " : ""}№{i+1} {Math.round(value*100)}%</span>{/each}{#if vqe.degraded || vqe.mic_health.some(v=>v<0.5)}<span class="err"> · низкая оценка, повторите проверку во время речи</span>{/if}
-      {:else}Штатная оценка микрофонов сейчас недоступна.{/if}
+      {:else if !micResult && !measuring}Штатная оценка микрофонов сейчас недоступна.{/if}
       {#if state.speaker?.mics?.levels?.length}
         {@const mics = state.speaker.mics}
         Всего: {mics.levels.length}{#if mics.broken?.length}, <b class="err">похоже, не работает №{mics.broken.join(", №")}</b>{/if}{#if mics.ambient_spl != null} · шум в комнате ≈ {Math.round(mics.ambient_spl)} дБ{/if}.

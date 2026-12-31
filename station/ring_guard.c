@@ -1,74 +1,87 @@
-// ring_guard.so: preload для platformd (Станция 1, tulip).
-// Пока jarvisd владеет кольцом (создаёт /dev/jarvisd/ring-owner.jv), записи
-// штатной Алисы в /dev/i2c-0 глушатся: два писателя в одно кольцо дают
-// дёргание анимации у jarvisd. Когда флага нет (кольцом рисует Алиса) —
-// всё проходит насквозь, стоковое поведение не меняется.
+// Станция 1. Пока Джарвис рисует кольцо, отбрасываем только запись
+// в два драйвера IS31FL3236A. Остальные устройства на шине и чтение
+// регистров должны продолжать работать.
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <linux/i2c.h>
+#include <linux/i2c-dev.h>
 #include <stdarg.h>
 #include <stdbool.h>
-#include <string.h>
+#include <stdint.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-static const char *FLAG = "/dev/jarvisd/ring-owner.jv";
-static const char *BUS = "/dev/i2c-0";
-static volatile int ring_fd = -1;
+#ifndef RING_OWNER
+#define RING_OWNER "/dev/jarvisd/ring-owner.jv"
+#define RING_BUS "/dev/i2c-0"
+#endif
 
-static bool jarvis_owns(void) { return access(FLAG, F_OK) == 0; }
+static bool ring_address(unsigned int addr) { return addr == 0x3f || addr == 0x3c; }
 
-static void note_fd(const char *path, int fd) {
-    if (fd >= 0 && path && strcmp(path, BUS) == 0) ring_fd = fd;
+static bool ring_bus(int fd) {
+    struct stat dev, bus;
+    return fstat(fd, &dev) == 0 && stat(RING_BUS, &bus) == 0
+        && dev.st_dev == bus.st_dev && dev.st_ino == bus.st_ino;
 }
 
-int open(const char *path, int flags, ...) {
-    mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = va_arg(ap, mode_t);
-        va_end(ap);
-    }
-    int (*real)(const char *, int, mode_t) = (void *)dlsym(RTLD_NEXT, "open");
-    int fd = real(path, flags, mode);
-    note_fd(path, fd);
-    return fd;
+// Не полагаемся на наличие файла. При аварийном выходе ядро ОС
+// освобождает блокировку, и Алиса сразу может рисовать снова.
+static bool jarvis_owns(void) {
+    int fd = open(RING_OWNER, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return false;
+    bool held = flock(fd, LOCK_SH | LOCK_NB) < 0 && errno == EWOULDBLOCK;
+    close(fd);
+    return held;
 }
 
-int openat(int dirfd, const char *path, int flags, ...) {
-    mode_t mode = 0;
-    if (flags & (O_CREAT | O_TMPFILE)) {
-        va_list ap;
-        va_start(ap, flags);
-        mode = va_arg(ap, mode_t);
-        va_end(ap);
+static bool ring_writes(const struct i2c_rdwr_ioctl_data *tx) {
+    if (!tx || !tx->msgs || !tx->nmsgs || tx->nmsgs > 42) return false;
+    for (uint32_t i = 0; i < tx->nmsgs; ++i) {
+        const struct i2c_msg *msg = &tx->msgs[i];
+        if ((msg->flags & (I2C_M_RD | I2C_M_TEN)) || !ring_address(msg->addr)) return false;
     }
-    int (*real)(int, const char *, int, mode_t) = (void *)dlsym(RTLD_NEXT, "openat");
-    int fd = real(dirfd, path, flags, mode);
-    note_fd(path, fd);
-    return fd;
+    return true;
+}
+
+// Вариант write после I2C_SLAVE. На незнакомом дескрипторе ничего не меняем.
+static unsigned char selected[1024];
+static bool tracked(int fd) { return (unsigned)fd < sizeof(selected); }
+
+#ifdef __ANDROID__
+typedef int request_t;
+#else
+typedef unsigned long request_t;
+#endif
+int ioctl(int fd, request_t req, ...) {
+    va_list ap;
+    va_start(ap, req);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+    int (*real)(int, request_t, ...) = (void *)dlsym(RTLD_NEXT, "ioctl");
+    if (req == I2C_RDWR && ring_bus(fd) && jarvis_owns()) {
+        const struct i2c_rdwr_ioctl_data *tx = (void *)arg;
+        if (ring_writes(tx)) return (int)tx->nmsgs;
+    }
+    int result = real(fd, req, arg);
+    if ((req == I2C_SLAVE || req == I2C_SLAVE_FORCE) && result == 0 && tracked(fd)) {
+        __atomic_store_n(&selected[fd], ring_address(arg) && ring_bus(fd), __ATOMIC_RELAXED);
+    }
+    return result;
 }
 
 ssize_t write(int fd, const void *buf, size_t n) {
-    if (fd >= 0 && fd == ring_fd && jarvis_owns()) return (ssize_t)n;
+    if (tracked(fd) && __atomic_load_n(&selected[fd], __ATOMIC_RELAXED)
+            && ring_bus(fd) && jarvis_owns()) return (ssize_t)n;
     ssize_t (*real)(int, const void *, size_t) = (void *)dlsym(RTLD_NEXT, "write");
     return real(fd, buf, n);
 }
 
-int ioctl(int fd, int req, ...) {
-    va_list ap;
-    va_start(ap, req);
-    void *arg = va_arg(ap, void *);
-    va_end(ap);
-    if (fd >= 0 && fd == ring_fd && jarvis_owns()) return 0;
-    int (*real)(int, int, void *) = (void *)dlsym(RTLD_NEXT, "ioctl");
-    return real(fd, req, arg);
-}
-
 int close(int fd) {
-    if (fd >= 0 && fd == ring_fd) ring_fd = -1;
+    if (tracked(fd)) __atomic_store_n(&selected[fd], 0, __ATOMIC_RELAXED);
     int (*real)(int) = (void *)dlsym(RTLD_NEXT, "close");
     return real(fd);
 }
