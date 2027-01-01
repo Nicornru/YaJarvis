@@ -79,16 +79,18 @@ impl ChildProcess {
         settings: Map<String, Value>,
     ) -> Result<(Self, Value), String> {
         let exe = crate::android_dns::plugin_exe(exe, data).await;
-        let (mut child, group) = Group::spawn(
-            Command::new(&exe)
-                .current_dir(data)
-                .env_clear()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .kill_on_drop(true),
-        )
-        .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(data)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        if crate::hardware::is_android() {
+            cmd.env("ANDROID_ROOT", "/system").env("ANDROID_DATA", "/data");
+        }
+        let (mut child, group) = Group::spawn(&mut cmd)
+            .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
         let mut input = child.stdin.take().ok_or("Нет stdin плагина")?;
         let mut output = child.stdout.take().ok_or("Нет stdout плагина")?;
         let init = tokio::time::timeout(
@@ -217,16 +219,18 @@ async fn launch_rpc(
     settings: Map<String, Value>,
 ) -> Result<(Child, Group, Connection, Value, super::ring::Lifetime), String> {
     let exe = crate::android_dns::plugin_exe(exe, data).await;
-    let (mut child, group) = Group::spawn(
-        Command::new(&exe)
-            .current_dir(data)
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .kill_on_drop(true),
-    )
-    .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.current_dir(data)
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true);
+    if crate::hardware::is_android() {
+        cmd.env("ANDROID_ROOT", "/system").env("ANDROID_DATA", "/data");
+    }
+    let (mut child, group) = Group::spawn(&mut cmd)
+        .map_err(|e| format!("Не удалось запустить Rust-плагин: {e}"))?;
     let input = child.stdin.take().ok_or("Нет stdin плагина")?;
     let output = child.stdout.take().ok_or("Нет stdout плагина")?;
     let m = manifest.clone();

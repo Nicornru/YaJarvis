@@ -39,16 +39,18 @@ impl Official {
         tokio::fs::create_dir_all(&data)
             .await
             .map_err(|error| error.to_string())?;
-        let (mut child, mut group) = Group::spawn(
-            Command::new(crate::android_dns::plugin_exe(&exe, &data).await)
-                .current_dir(data)
-                .env_clear()
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .kill_on_drop(true),
-        )
-        .map_err(|error| format!("Не удалось запустить {}: {error}", manifest.name))?;
+        let mut cmd = Command::new(crate::android_dns::plugin_exe(&exe, &data).await);
+        cmd.current_dir(data)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        if crate::hardware::is_android() {
+            cmd.env("ANDROID_ROOT", "/system").env("ANDROID_DATA", "/data");
+        }
+        let (mut child, mut group) = Group::spawn(&mut cmd)
+            .map_err(|error| format!("Не удалось запустить {}: {error}", manifest.name))?;
         let input = child.stdin.take().ok_or("Нет stdin плагина")?;
         let output = child.stdout.take().ok_or("Нет stdout плагина")?;
         let id = manifest.id.clone();
